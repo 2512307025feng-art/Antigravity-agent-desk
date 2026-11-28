@@ -1,8 +1,53 @@
-# Codex Sol Desk
+# Antigravity Codex · DSH Desk
 
-Codex Sol Desk 是 Antigravity 的本地 MCP Apps 控制台。它集中管理 Codex 和 DSH（DeepSeek Harness）子代理，显示 Codex 5 小时与一周额度、DeepSeek 余额及当日用量。
+仓库 [nianuo/Antigravity-codex-dsh-desk](https://github.com/nianuo/Antigravity-codex-dsh-desk)，插件 ID `codex-sol-desk`。
+
+## 安装与更新
+
+准备 Node.js 22 或以上版本及支持 MCP Apps 的 Antigravity。运行代理脚本还需要 PowerShell，以及对应的 Codex CLI 或 DeepSeek Harness。
+
+### 方式一：npx 一键安装 / 无损升级（推荐）
+
+```sh
+npx -y github:nianuo/Antigravity-codex-dsh-desk
+```
+
+命令默认安装到 `~/.gemini/config/plugins/codex-sol-desk`，自动安装依赖并构建界面。更新时重复执行同一命令，原有 `data/` 里的个人设置、自定义壁纸和构图坐标会完整保留。
+
+| 参数 | 作用 |
+| --- | --- |
+| `--dir <path>` | 指定目标目录，优先于 `ANTIGRAVITY_PLUGIN_DIR`。含空格的路径请加引号。 |
+| `--dry-run` | 预览文件和操作步骤。 |
+| `--skip-npm` | 仅复制插件文件，跳过依赖安装和 UI 构建。 |
+| `--uninstall` | 移除插件代码和构建产物，保留 `data/`。 |
+| `--uninstall --purge-data` | 连同 `data/` 一起删除安装目录。 |
+| `--help` 或 `-h` | 查看命令行帮助。 |
+
+```sh
+npx -y github:nianuo/Antigravity-codex-dsh-desk --dry-run --dir "./插件目录"
+npx -y github:nianuo/Antigravity-codex-dsh-desk --uninstall
+```
+
+PowerShell 如果拦截 `npx.ps1`，可使用 `npx.cmd` 执行相同参数。
+
+### 方式二：手动 Git 克隆安装
+
+```powershell
+$checkout = Join-Path $HOME '.gemini/config/plugins/codex-sol-desk'
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $checkout) | Out-Null
+git clone https://github.com/nianuo/Antigravity-codex-dsh-desk.git $checkout
+Set-Location $checkout
+npm.cmd install --include=dev --no-audit --no-fund
+node scripts/build-ui.mjs
+```
+
+在 macOS 或 Linux 上用 `npm` 替换 `npm.cmd`。
+
+安装后，在 Antigravity 中启用插件，从侧栏打开「子代理控制台」，也可以调用 `open_codex_desk`。如果 Antigravity 已开启，重启应用或在 MCP Servers 设置中刷新 `codex-sol-desk_desk`。MCP 入口定义见 [mcp_config.json](mcp_config.json)。
 
 ## 核心特性
+
+在面板里管理 Codex 和 DSH（DeepSeek Harness）子代理，并查看 Codex 5 小时与一周额度、DeepSeek 余额和当日用量。
 
 - **双代理控制**可独立启停 Codex 与 DSH，分别设置模型、权限和超时。DSH 读取桌面配置，可在 DeepSeek 官方、Qwen 等已配置渠道之间切换。
 - **三套主题**包括「风绫 / 花月 / 墨月」。风绫默认横幅是原创 SVG 插画，也可以上传自己的图片，拖动调整构图、微调缩放并保存。
@@ -10,20 +55,14 @@ Codex Sol Desk 是 Antigravity 的本地 MCP Apps 控制台。它集中管理 Co
 - **双保险超时**同时监控无输出时长与任务总时长。关闭代理时启动脚本返回 `42`，触发超时后终止进程树并返回 `124`。
 - **DeepSeek 实时余额与峰谷价**可手动刷新余额，失败后回退到本地账本。面板按北京时间显示 DeepSeek 官方渠道下一次峰谷价切换的倒计时，内置 2026 年节假日表。
 
-## 安装与构建
+## 常用命令
 
-准备 Node.js 22 或以上版本及支持 MCP Apps 的 Antigravity。Windows 上运行代理脚本需要 PowerShell，以及对应的 Codex CLI 或 DeepSeek Harness。以下命令中的 `OWNER` 请替换为仓库所有者。
+在插件目录下使用 PowerShell 运行子代理。两个脚本均默认读取 `data/settings.json`，并接受 `-WorkDir` 和 `-PromptFile`。
 
 ```powershell
-$checkout = Join-Path $HOME '.gemini/config/plugins/codex-sol-desk'
-New-Item -ItemType Directory -Force -Path (Split-Path -Parent $checkout) | Out-Null
-git clone https://github.com/OWNER/codex-sol-desk.git $checkout
-Set-Location $checkout
-npm install
-npm run build:ui
+.\scripts\run-codex-sol.ps1 -Prompt '检查当前目录的项目结构' -Mode read-only
+.\scripts\run-dsh-agent.ps1 -Prompt '总结当前目录的 README' -Mode read-only
 ```
-
-在 Antigravity 中启用插件后，从侧栏打开「子代理控制台」，也可以调用 `open_codex_desk`。插件的 MCP 入口在 [mcp_config.json](mcp_config.json) 中。两个启动脚本都位于 `scripts/`，默认读取插件目录下的 `data/settings.json`。
 
 ## 环境变量
 
@@ -31,6 +70,7 @@ npm run build:ui
 
 | 变量 | 用途 | 默认行为 |
 | --- | --- | --- |
+| `ANTIGRAVITY_PLUGIN_DIR` | 一键安装、升级或卸载的目标目录 | 使用 `~/.gemini/config/plugins/codex-sol-desk` |
 | `CODEX_HOME` | Codex 配置、模型缓存与会话目录 | 使用 `~/.codex` |
 | `CODEX_BIN` | Codex CLI 的完整路径。面板的实时额度 RPC 使用可直接执行的二进制。 | 启动脚本在 `PATH`、Windows 应用包及 npm 全局目录中检测 |
 | `DSH_HOME` | DSH 桌面配置、账本与凭据目录 | 使用 `~/.dsh` |
@@ -51,7 +91,7 @@ npm run build:ui
 npm test
 ```
 
-构建产物位于 `dist/app.html`。安装依赖后，可以在全新检出的目录中离线运行测试。测试使用临时目录模拟 Codex 会话、模型缓存、DSH 渠道和账本，模拟实时余额接口，并启动本地 MCP stdio 进程验证工具与 UI 资源。
+构建产物位于 `dist/app.html`。安装依赖后，可离线运行测试。后端测试使用临时目录模拟 Codex 会话、模型缓存、DSH 渠道和账本，模拟实时余额接口，并启动本地 MCP stdio 进程验证工具与 UI 资源。安装器测试覆盖预览、全新安装、保留个人配置的升级和卸载。
 
 ## 许可证
 
