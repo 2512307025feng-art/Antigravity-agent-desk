@@ -2,6 +2,12 @@
 
 子代理控制台的插件 ID 为 `antigravity-codex-dsh-desk`。[GitHub 仓库](https://github.com/nianuo/Antigravity-codex-dsh-desk)
 
+## 效果预览
+
+| Codex (GPT) 面板 | DeepSeek Harness 面板 |
+| :---: | :---: |
+| ![Codex (GPT) 面板预览](docs/preview-codex.png) | ![DeepSeek Harness 面板预览](docs/preview-dsh.png) |
+
 ## 安装与更新
 
 准备 Node.js 22 或以上版本及支持 MCP Apps 的 Antigravity。运行代理脚本还需要 PowerShell，以及对应的 Codex CLI 或 DeepSeek Harness。
@@ -52,7 +58,7 @@ node scripts/build-ui.mjs
 在面板里管理 Codex 和 DSH（DeepSeek Harness）子代理，并查看 Codex 5 小时与一周额度、DeepSeek 余额和当日用量。
 
 - **单代理自动探测**在打开控制台时检测本机 CLI。首次打开且仅安装其中一个 CLI 时，控制台会启用已安装的代理并保存开关设置，缺失的 CLI 会在对应页签显示提示。仅安装 DSH 时，控制台默认打开 DSH 页签。已有设置文件时沿用保存的开关。
-- **双代理控制**可独立启停 Codex 与 DSH，分别设置模型、权限和超时。DSH 读取桌面配置，可在 DeepSeek 官方、Qwen 等已配置渠道之间切换。
+- **双代理控制**可独立启停 Codex 与 DeepSeek Harness，分别设置模型、推理强度、权限和超时。DeepSeek 官方渠道原生支持 `off` / `low` / `high`（默认）/ `max` 四档推理强度；第三方兼容渠道（如 Qwen）按桌面 `cordis.patch.yml` 中的 `reasoningEfforts` 声明自动启用对应档位，未声明时自动置灰禁用。
 - **三套主题**包括「风绫 / 花月 / 墨月」。风绫默认横幅是原创 SVG 插画，也可以上传自己的图片，拖动调整构图、微调缩放并保存。
 - **Codex 极速推理**为支持的模型启用 `service_tier="priority"`，适用模型的速度约为 1.5× 或 2×，具体取决于模型。面板也可将模型、推理强度和速度档位同步到 Codex 全局 `config.toml`。
 - **双保险超时**同时监控无输出时长与任务总时长。关闭代理时启动脚本返回 `42`，触发超时后终止进程树并返回 `124`。

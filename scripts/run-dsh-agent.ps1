@@ -11,6 +11,8 @@ param(
     [string]$Provider,
     [ValidateNotNullOrEmpty()]
     [string]$Model,
+    [ValidateSet("off", "minimal", "low", "medium", "high", "xhigh", "max")]
+    [string]$ReasoningEffort,
     [ValidateRange(1, 2147483647)]
     [int]$TimeoutSec,
     [string]$SessionId,
@@ -63,6 +65,39 @@ if ($MaxTotalTimeoutSec) {
 $effectiveTotalTimeout = [Math]::Max($effectiveTotalTimeout, $effectiveTimeout)
 if (-not $effectiveProvider.Trim() -or -not $effectiveModel.Trim()) {
     throw "DSH 渠道和模型必须为非空字符串。"
+}
+$effectiveProvider = $effectiveProvider.Trim()
+$effectiveModel = $effectiveModel.Trim()
+
+$officialProviders = @("deepseek-official", "deepseek-account")
+$officialEfforts = @("off", "low", "high", "max")
+$isOfficial = $effectiveProvider -cin $officialProviders
+$hasEffortOverride = $PSBoundParameters.ContainsKey("ReasoningEffort")
+$candidateEffort = if ($desk.reasoningEffort -is [string]) { $desk.reasoningEffort.Trim() } else { "" }
+$emitReasoningEffort = ""
+if ($hasEffortOverride) {
+    $emitReasoningEffort = $ReasoningEffort.ToLowerInvariant()
+    if ($isOfficial -and $emitReasoningEffort -cnotin $officialEfforts) {
+        throw "DeepSeek 官方渠道的推理强度仅支持 off、low、high、max，收到：$ReasoningEffort。"
+    }
+} elseif ($isOfficial) {
+    $emitReasoningEffort = if ($candidateEffort -cin $officialEfforts) { $candidateEffort } else { "high" }
+}
+
+function Get-DshDeclaredEfforts([string]$LlmYaml, [string]$ProviderId, [string]$ModelId) {
+    $inputJson = ConvertTo-Json -InputObject @($LlmYaml, $ProviderId, $ModelId) -Compress
+    $base64 = [Convert]::ToBase64String($utf8NoBom.GetBytes($inputJson))
+    $backendPath = Join-Path (Split-Path -Parent $PSScriptRoot) "src\backend.mjs"
+    $efforts = $base64 | & node --input-type=module -e '
+        import fs from ''node:fs'';
+        import { pathToFileURL } from ''node:url'';
+        const { readDshDeclaredEfforts } = await import(pathToFileURL(process.argv[1]));
+        const input = Buffer.from(fs.readFileSync(0, ''utf8''), ''base64'').toString(''utf8'');
+        const efforts = readDshDeclaredEfforts(...JSON.parse(input));
+        for (const effort of efforts) console.log(effort);
+    ' -- $backendPath
+    if ($LASTEXITCODE -ne 0) { throw "读取 DSH 第三方模型推理档位失败。" }
+    return $efforts
 }
 
 function Find-DshCli {
@@ -144,6 +179,10 @@ if (Test-Path -LiteralPath $desktopPatch -PathType Leaf) {
             $normalized = $normalized -replace '(?ms)^ *(?:---|\.\.\.)[ \t]*(?:\r?\n|$).*', ''
             if ($normalized -match '(?m)^-[ \t]+id:[ \t]+(?:llm-pi-ai|"llm-pi-ai"|''llm-pi-ai'')[ \t]*(?:#.*)?\r?$') {
                 $overlayItems += $normalized.TrimEnd()
+                if (-not $isOfficial -and -not $hasEffortOverride -and $candidateEffort) {
+                    $declaredEfforts = @(Get-DshDeclaredEfforts $normalized $effectiveProvider $effectiveModel)
+                    if ($candidateEffort -cin $declaredEfforts) { $emitReasoningEffort = $candidateEffort }
+                }
                 break
             }
         }
@@ -153,9 +192,12 @@ $overlayItems += @(
     "- id: agent-default-model"
     '  name: "@deepseek-ai/dsh-agent-default-model"'
     "  config:"
-    "    provider: $(ConvertTo-Json -InputObject $effectiveProvider.Trim() -Compress)"
-    "    model: $(ConvertTo-Json -InputObject $effectiveModel.Trim() -Compress)"
+    "    provider: $(ConvertTo-Json -InputObject $effectiveProvider -Compress)"
+    "    model: $(ConvertTo-Json -InputObject $effectiveModel -Compress)"
 )
+if (-not [string]::IsNullOrWhiteSpace($emitReasoningEffort)) {
+    $overlayItems += "    reasoningEffort: $(ConvertTo-Json -InputObject $emitReasoningEffort -Compress)"
+}
 
 function Write-Utf8File([string]$FilePath, [string]$Content) {
     $base64 = [Convert]::ToBase64String($utf8NoBom.GetBytes($Content))

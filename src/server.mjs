@@ -4,6 +4,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import {
+  DSH_OFFICIAL_PROVIDERS,
   PLUGIN_ROOT,
   ensureDataDir,
   getDashboardState,
@@ -41,7 +42,8 @@ function loadAppHtml() {
 }
 
 function summarizeState(state) {
-  const { settings, quota, dshUsage } = state;
+  const { settings, quota, dshCatalog, dshUsage } = state;
+  const { dsh } = settings;
   const switchLabel = settings.enabled ? '开启' : '已停用';
   const fiveH =
     quota?.fiveHour?.remainingPercent != null
@@ -51,14 +53,17 @@ function summarizeState(state) {
     quota?.weekly?.remainingPercent != null
       ? `${quota.weekly.remainingPercent}% 剩余`
       : '暂无数据';
-  const dshStatus = settings.dsh.enabled ? '开启' : '已停用';
+  const dshStatus = dsh.enabled ? '开启' : '已停用';
   const dshBalance = dshUsage.balance === null
     ? '暂无数据'
     : `${dshUsage.currency === 'CNY' ? '¥' : `${dshUsage.currency} `}${dshUsage.balance.toFixed(2)}`;
   const codexTimeouts = `静默 ${settings.timeoutSec}s / 兜底 ${settings.maxTotalTimeoutSec}s`;
   const codexSpeed = settings.fastMode ? ' · ⚡极速' : '';
-  const dshTimeouts = `静默 ${settings.dsh.timeoutSec}s / 兜底 ${settings.dsh.maxTotalTimeoutSec}s`;
-  return `子代理控制台已打开｜Codex：${switchLabel} (${settings.model} · ${settings.reasoningEffort}${codexSpeed} · ${codexTimeouts})｜5h 余额：${fiveH}｜一周余额：${weekly}｜DSH：${dshStatus} (${settings.dsh.provider}/${settings.dsh.model} · ${dshTimeouts})｜余额：${dshBalance}`;
+  const dshTimeouts = `静默 ${dsh.timeoutSec}s / 兜底 ${dsh.maxTotalTimeoutSec}s`;
+  const dshModel = dshCatalog?.providers.find(({ id }) => id === dsh.provider)?.models.find(({ id }) => id === dsh.model);
+  const dshEffort = DSH_OFFICIAL_PROVIDERS.has(dsh.provider) || dshModel?.reasoningSupported
+    ? `${dsh.reasoningEffort} · ` : '';
+  return `子代理控制台已打开｜Codex：${switchLabel} (${settings.model} · ${settings.reasoningEffort}${codexSpeed} · ${codexTimeouts})｜5h 余额：${fiveH}｜一周余额：${weekly}｜DSH：${dshStatus} (${dsh.provider}/${dsh.model} · ${dshEffort}${dshTimeouts})｜余额：${dshBalance}`;
 }
 
 const dataDir = ensureDataDir(parseDataDirArg(process.argv.slice(2)));
@@ -168,6 +173,7 @@ server.registerTool(
         enabled: z.boolean().optional(),
         provider: z.string().min(1).optional(),
         model: z.string().min(1).optional(),
+        reasoningEffort: z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']).optional(),
         mode: z.enum(['read-only', 'workspace-write']).optional(),
         timeoutSec: z.number().int().min(30).max(1800).optional(),
         maxTotalTimeoutSec: z.number().int().min(60).max(7200).optional(),

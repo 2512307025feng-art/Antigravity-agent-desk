@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import {
   DEFAULT_BANNER_POSITION,
+  DEFAULT_SETTINGS,
   PLUGIN_ROOT,
   detectAgentAvailability,
   getDashboardState,
@@ -81,10 +83,33 @@ test.before(() => {
     '        models:',
     '          - id: qwen3.8-flash',
     '            name: "Qwen Flash Fixture"',
+    '          - id: qwen-reasoning',
+    '            reasoningEfforts:',
+    '              max: maximum',
+    '              "high": extended',
+    '              custom: ignored',
+    '              minimal: light',
+    '              off: disabled',
+    '          - id: qwen-flow',
+    '            reasoningEfforts: { xhigh: { low: nested }, "medium": balanced } # inline map',
+    '          - id: qwen-false',
+    '            reasoningEfforts: false',
+    '          - id: qwen-empty',
+    '            reasoningEfforts: {}',
+    '          - id: qwen-sequence',
+    '            reasoningEfforts:',
+    '              - high: extended',
+    '          - id: qwen-scalar',
+    '            reasoningEfforts: "{ high: extended }"',
+    '      deepseek-account:',
+    '        models:',
+    '          - id: deepseek-account-flash',
+    '            reasoningEfforts: false',
     '- id: agent-default-model',
     '  config:',
     '    provider: qwen',
-    '    model: qwen3.8-flash',
+    '    model: qwen-reasoning',
+    '    reasoningEffort: "max"',
     '',
   ].join('\n'));
   fs.writeFileSync(path.join(dshHome, '.dshw-usage.json'), JSON.stringify({
@@ -107,6 +132,7 @@ test.after(() => {
 
 test('settings CRUD and validation', () => {
   const dir = freshDir('settings');
+  assert.equal(DEFAULT_SETTINGS.dsh.reasoningEffort, 'high');
   const initial = readSettings(dir);
   assert.equal(initial.enabled, true);
   assert.equal(initial.model, 'gpt-6.2-sol');
@@ -118,6 +144,7 @@ test('settings CRUD and validation', () => {
     enabled: true,
     provider: 'deepseek-official',
     model: 'deepseek-flash',
+    reasoningEffort: 'high',
     mode: 'workspace-write',
     timeoutSec: 240,
     maxTotalTimeoutSec: 1800,
@@ -135,7 +162,7 @@ test('settings CRUD and validation', () => {
     fastMode: 'true',
     timeoutSec: 600,
     maxTotalTimeoutSec: 120,
-    dsh: { timeoutSec: 300, maxTotalTimeoutSec: 60 },
+    dsh: { timeoutSec: 300, maxTotalTimeoutSec: 60, reasoningEffort: 'unknown' },
   }));
   assert.deepEqual(readSettings(legacyDir), {
     ...initial,
@@ -172,8 +199,8 @@ test('settings CRUD and validation', () => {
     assert.throws(() => updateSettings(dir, { fastMode }), /fastMode 必须为布尔值/);
   }
 
-  const dshPatch = { provider: 'qwen', model: 'qwen3.7-plus', mode: 'read-only', maxTotalTimeoutSec: 1200 };
-  const dsh = { ...initial.dsh, ...dshPatch };
+  const dshPatch = { provider: 'qwen', model: 'qwen3.7-plus', reasoningEffort: ' minimal ', mode: 'read-only', maxTotalTimeoutSec: 1200 };
+  const dsh = { ...initial.dsh, ...dshPatch, reasoningEffort: 'minimal' };
   assert.deepEqual(updateSettings(dir, { dsh: dshPatch }), { ...updated, dsh });
   const partial = { ...updated, dsh: { ...dsh, enabled: false, timeoutSec: 600 } };
   assert.deepEqual(updateSettings(dir, { dsh: { enabled: false, timeoutSec: 600 } }), partial);
@@ -192,6 +219,9 @@ test('settings CRUD and validation', () => {
     assert.throws(() => updateSettings(dir, { maxTotalTimeoutSec: value }), /maxTotalTimeoutSec 必须/);
     assert.throws(() => updateSettings(dir, { dsh: { maxTotalTimeoutSec: value } }), /dsh\.maxTotalTimeoutSec/);
   }
+  for (const value of ['none', 'ultra', ' ', 'HIGH', 3, false, null]) {
+    assert.throws(() => updateSettings(dir, { dsh: { reasoningEffort: value } }), /dsh\.reasoningEffort/);
+  }
   assert.deepEqual(readSettings(dir), partial);
 
   const raisedIdle = updateSettings(dir, { timeoutSec: 1000, dsh: { timeoutSec: 1300 } });
@@ -202,21 +232,54 @@ test('settings CRUD and validation', () => {
   assert.equal(updateSettings(dir, { fastMode: false }).fastMode, false);
 });
 
-test('readDshCatalog reads the local DeepSeek and Qwen channels', () => {
+test('readDshCatalog reads local provider reasoning capabilities and the desktop default', () => {
   const catalog = readDshCatalog();
   assert.equal(catalog.installed, true);
   assert.equal(catalog.dshHome, TEST_HOMES.DSH_HOME);
-  assert.deepEqual(catalog.desktopDefault, { provider: 'qwen', model: 'qwen3.8-flash' });
+  assert.deepEqual(catalog.desktopDefault, { provider: 'qwen', model: 'qwen-reasoning', reasoningEffort: 'max' });
+  const officialEffort = { reasoningSupported: true, efforts: ['off', 'low', 'high', 'max'], defaultEffort: 'high' };
+  for (const providerId of ['deepseek-official', 'deepseek-account']) {
+    const models = catalog.providers.find(({ id }) => id === providerId)?.models;
+    assert.ok(models?.length, providerId);
+    for (const { id, name, ...capabilities } of models) {
+      assert.ok(id && name);
+      assert.deepEqual(capabilities, officialEffort);
+    }
+  }
+  const unsupportedEffort = { reasoningSupported: false, efforts: [], defaultEffort: null };
   const qwen = catalog.providers.find(({ id }) => id === 'qwen');
   assert.equal(qwen?.displayName, 'Qwen Fixture');
-  assert.deepEqual(qwen?.models, [{ id: 'qwen3.8-flash', name: 'Qwen Flash Fixture' }]);
-  for (const [providerId, modelId] of [
-    ['deepseek-official', 'deepseek-flash'],
-    ['qwen', 'qwen3.8-flash'],
+  const getModel = (modelId) => qwen.models.find(({ id }) => id === modelId);
+  assert.deepEqual(getModel('qwen3.8-flash'), { id: 'qwen3.8-flash', name: 'Qwen Flash Fixture', ...unsupportedEffort });
+  assert.deepEqual(getModel('qwen-reasoning'), {
+    id: 'qwen-reasoning', name: 'qwen-reasoning',
+    reasoningSupported: true, efforts: ['off', 'minimal', 'high', 'max'], defaultEffort: 'high',
+  });
+  assert.deepEqual(getModel('qwen-flow'), {
+    id: 'qwen-flow', name: 'qwen-flow',
+    reasoningSupported: true, efforts: ['medium', 'xhigh'], defaultEffort: 'medium',
+  });
+  for (const id of ['qwen-false', 'qwen-empty', 'qwen-sequence', 'qwen-scalar']) {
+    assert.deepEqual(getModel(id), { id, name: id, ...unsupportedEffort });
+  }
+
+  const ledgerHome = freshDir('dsh-ledger');
+  fs.writeFileSync(path.join(ledgerHome, '.dshw-usage.json'), JSON.stringify({ events: [
+    { provider: 'deepseek-account', model: 'account-ledger-model' },
+    { provider: 'deepseek-official', model: 'official-ledger-model' },
+    { provider: 'compatible', model: 'compatible-ledger-model' },
+    { model: 'qwen-ledger-model' },
+  ] }));
+  const ledgerCatalog = readDshCatalog(ledgerHome);
+  assert.equal(ledgerCatalog.desktopDefault, null);
+  for (const [provider, id, effort] of [
+    ['deepseek-account', 'account-ledger-model', officialEffort],
+    ['deepseek-official', 'official-ledger-model', officialEffort],
+    ['compatible', 'compatible-ledger-model', unsupportedEffort],
+    ['qwen', 'qwen-ledger-model', unsupportedEffort],
   ]) {
-    const provider = catalog.providers.find(({ id }) => id === providerId);
-    assert.ok(provider, `expected the ${providerId} channel`);
-    assert.ok(provider.models.some(({ id }) => id === modelId), `expected ${modelId} in ${providerId}`);
+    const models = ledgerCatalog.providers.find((entry) => entry.id === provider)?.models;
+    assert.deepEqual(models?.find((entry) => entry.id === id), { id, name: id, ...effort });
   }
 });
 
@@ -587,15 +650,91 @@ test('banner uploads replace the composition and reset restores the built-in cro
   assert.deepEqual(readBannerPosition(dir), DEFAULT_BANNER_POSITION);
 });
 
+test('DSH PowerShell launcher emits reasoning effort only when applicable or explicitly overridden', {
+  skip: process.platform !== 'win32',
+}, (t) => {
+  const fixture = freshDir('dsh-launcher');
+  for (const dir of ['scripts', 'src', 'data']) fs.mkdirSync(path.join(fixture, dir));
+  const launcher = path.join(fixture, 'scripts', 'run-dsh-agent.ps1');
+  fs.copyFileSync(path.join(PLUGIN_ROOT, 'scripts', 'run-dsh-agent.ps1'), launcher);
+  fs.copyFileSync(path.join(PLUGIN_ROOT, 'src', 'backend.mjs'), path.join(fixture, 'src', 'backend.mjs'));
+
+  const fakeDsh = path.join(fixture, 'fake-dsh.cmd');
+  fs.writeFileSync(fakeDsh, '@echo off\r\nnode "%~dp0fake-dsh.cjs" "%~4"\r\n');
+  fs.writeFileSync(path.join(fixture, 'fake-dsh.cjs'), [
+    "const fs = require('node:fs');",
+    'fs.readFileSync(0);',
+    "process.stdout.write(fs.readFileSync(process.argv[2], 'utf8'));",
+  ].join('\n'));
+
+  const run = (...args) => spawnSync('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', ...args,
+  ], {
+    env: { ...process.env, DESK_TEST_LAUNCHER: launcher },
+    encoding: 'utf8',
+    timeout: 15_000,
+    windowsHide: true,
+  });
+  const parsed = run('-Command', [
+    '$tokens = $null; $errors = $null;',
+    '[void][System.Management.Automation.Language.Parser]::ParseFile($env:DESK_TEST_LAUNCHER, [ref]$tokens, [ref]$errors);',
+    'if ($errors.Count) { $errors | Out-String; exit 1 }',
+  ].join(' '));
+  if (parsed.error?.code === 'ENOENT') {
+    t.skip('Windows PowerShell is unavailable');
+    return;
+  }
+  assert.ifError(parsed.error);
+  assert.equal(parsed.status, 0, parsed.stderr || parsed.stdout);
+
+  const settingsFile = path.join(fixture, 'data', 'settings.json');
+  const launch = (dsh, override) => {
+    fs.writeFileSync(settingsFile, JSON.stringify({ dsh }));
+    return run('-File', launcher, '-Prompt', 'fixture prompt', '-WorkDir', fixture, '-DshPath', fakeDsh,
+      ...(override ? ['-ReasoningEffort', override] : []));
+  };
+  const qwen = { provider: 'qwen', model: 'qwen-reasoning' };
+  for (const [label, dsh, override, expected] of [
+    ['official default', {}, undefined, 'high'],
+    ['official saved and trimmed', { reasoningEffort: ' low ' }, undefined, 'low'],
+    ['official invalid saved value', { reasoningEffort: 'medium' }, undefined, 'high'],
+    ['official account override', { provider: 'deepseek-account', reasoningEffort: 'low' }, 'off', 'off'],
+    ['third-party matching declaration', { ...qwen, reasoningEffort: ' max ' }, undefined, 'max'],
+    ['third-party flow declaration', { ...qwen, model: 'qwen-flow', reasoningEffort: 'xhigh' }, undefined, 'xhigh'],
+    ['third-party undeclared value', { ...qwen, reasoningEffort: 'low' }, undefined, null],
+    ['third-party absent declaration', { ...qwen, model: 'qwen3.8-flash', reasoningEffort: 'high' }, undefined, null],
+    ['third-party false declaration', { ...qwen, model: 'qwen-false', reasoningEffort: 'high' }, undefined, null],
+    ['third-party explicit override', { ...qwen, model: 'qwen3.8-flash' }, 'medium', 'medium'],
+  ]) {
+    const launched = launch(dsh, override);
+    assert.ifError(launched.error);
+    assert.equal(launched.status, 0, label + ' - ' + (launched.stderr || launched.stdout));
+    assert.match(launched.stdout, /^- id: llm-pi-ai\r?$/m, label);
+    const overlay = launched.stdout.split('- id: agent-default-model')[1];
+    assert.ok(overlay, label);
+    const effort = overlay.match(/^    reasoningEffort: "([^"]+)"\r?$/m)?.[1] ?? null;
+    assert.equal(effort, expected, label);
+  }
+  const rejected = launch({}, 'medium');
+  assert.ifError(rejected.error);
+  assert.notEqual(rejected.status, 0);
+  assert.match(rejected.stderr, /off、low、high、max.*medium/);
+  assert.deepEqual(fs.readdirSync(path.join(fixture, 'data')), ['settings.json']);
+});
+
 test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and tools', async () => {
   const dataDir = freshDir('mcp-data');
   const serverPath = path.join(PLUGIN_ROOT, 'src', 'server.mjs');
   const appHtmlPath = path.join(freshDir('mcp-ui'), 'app.html');
-  // Exercise app resource delivery from a fresh checkout with no bundled UI.
-  const template = fs.readFileSync(path.join(PLUGIN_ROOT, 'src', 'ui', 'template.html'), 'utf8');
+  const builtUi = path.join(PLUGIN_ROOT, 'dist', 'app.html');
+  if (!fs.existsSync(builtUi)) {
+    const build = spawnSync(process.execPath, [path.join(PLUGIN_ROOT, 'scripts', 'build-ui.mjs')], { encoding: 'utf8' });
+    assert.ifError(build.error);
+    assert.equal(build.status, 0, build.stderr);
+  }
+  fs.copyFileSync(builtUi, appHtmlPath);
   const banner = fs.readFileSync(path.join(PLUGIN_ROOT, 'assets', 'default-banner.svg'));
   const bannerSrc = `data:image/svg+xml;base64,${banner.toString('base64')}`;
-  fs.writeFileSync(appHtmlPath, template.replace('__DEFAULT_BANNER_DATA_URL__', bannerSrc));
 
   const client = new Client({ name: 'test-client', version: '1.0.0' });
   const transport = new StdioClientTransport({
@@ -629,6 +768,8 @@ test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and to
     const appOnlyTool = toolsRes.tools.find((t) => t.name === 'desk_update_settings');
     assert.deepEqual(appOnlyTool._meta?.ui?.visibility, ['app']);
     assert.equal(appOnlyTool.inputSchema.properties.fastMode.type, 'boolean');
+    assert.deepEqual(appOnlyTool.inputSchema.properties.dsh.properties.reasoningEffort.enum,
+      ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 
     const resourcesRes = await client.listResources();
     const uiRes = resourcesRes.resources.find((r) => r.uri === 'ui://antigravity-codex-dsh-desk/app.html');
@@ -640,7 +781,8 @@ test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and to
     assert.equal(readRes.contents[0].mimeType, 'text/html;profile=mcp-app');
     assert.ok(readRes.contents[0].text.includes('子代理控制台'));
     assert.ok(readRes.contents[0].text.includes('Codex (GPT)'));
-    assert.ok(readRes.contents[0].text.includes('DSH (DeepSeek / Qwen)'));
+    assert.match(readRes.contents[0].text, /id="dshTab"[^>]*aria-controls="dshPanel"[^>]*>\s*<span[^>]*id="dshStatusDot"[^>]*><\/span><span>DeepSeek Harness<\/span>/);
+    assert.doesNotMatch(readRes.contents[0].text, /DSH \(DeepSeek \/ Qwen\)/);
     assert.match(readRes.contents[0].text, /<html lang="zh-CN" data-theme="fuling">/);
     assert.ok(readRes.contents[0].text.includes('风绫'));
     assert.ok(readRes.contents[0].text.includes(`id="bannerImg" src="${bannerSrc}"`));
@@ -649,6 +791,7 @@ test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and to
       'codexMissingNotice', 'dshMissingNotice',
       'dshUpdatedLabel', 'dshSourceBadge', 'btnRefreshDsh', 'dshRefreshIcon',
       'dshWarningNotice', 'dshPricingBadge', 'dshPricingDetail', 'dshBalanceBreakdown',
+      'dshEffortField', 'dshEffortLabel', 'dshEffortHint', 'dshEffortBar', 'dshEffortDesc',
     ]) {
       assert.ok(readRes.contents[0].text.includes(`id="${id}"`), `missing UI marker ${id}`);
     }
@@ -680,7 +823,7 @@ test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and to
     assert.ok(!resetRes.isError, JSON.stringify(resetRes.content));
     assert.deepEqual(resetRes.structuredContent, { bannerDataUrl: null, bannerPosition: DEFAULT_BANNER_POSITION });
 
-    const dshPatch = { enabled: false, provider: 'qwen', model: 'qwen3.7-plus', maxTotalTimeoutSec: 1200 };
+    const dshPatch = { enabled: false, provider: 'qwen', model: 'qwen3.8-flash', reasoningEffort: 'max', maxTotalTimeoutSec: 1200 };
     const updateRes = await client.callTool({
       name: 'desk_update_settings',
       arguments: { maxTotalTimeoutSec: 900, dsh: dshPatch, fastMode: true },
@@ -690,6 +833,13 @@ test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and to
     assert.equal(updateRes.structuredContent.settings.maxTotalTimeoutSec, 900);
     assert.equal(updateRes.structuredContent.settings.fastMode, true);
     assert.deepEqual(updateRes.structuredContent.settings.dsh, expectedDsh);
+    assert.deepEqual(readSettings(dataDir).dsh, expectedDsh);
+
+    const invalidEffort = await client.callTool({
+      name: 'desk_update_settings', arguments: { dsh: { reasoningEffort: 'ultra' } },
+    });
+    assert.equal(invalidEffort.isError, true);
+    assert.deepEqual(readSettings(dataDir).dsh, expectedDsh);
 
     const callRes = await client.callTool({ name: 'open_agent_desk', arguments: {} });
     assert.deepEqual(callRes.structuredContent.availability, {
@@ -707,11 +857,21 @@ test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and to
     assert.deepEqual(callRes.structuredContent.settings.dsh, expectedDsh);
     assert.match(callRes.content[0].text, /静默 300s \/ 兜底 900s/);
     assert.match(callRes.content[0].text, /⚡极速/);
-    assert.match(callRes.content[0].text, /静默 240s \/ 兜底 1200s/);
+    assert.match(callRes.content[0].text, /\(qwen\/qwen3\.8-flash · 静默 240s \/ 兜底 1200s\)/);
     assert.ok(callRes.structuredContent.dshCatalog.providers.some(({ id }) => id === 'qwen'));
     assert.equal(callRes.structuredContent.dshCatalog.dshHome, TEST_HOMES.DSH_HOME);
     assert.equal(callRes.structuredContent.dshUsage.balance, 8.25);
     assert.equal(callRes.structuredContent.dshUsage.todayUsage, 0.125);
+
+    for (const [dsh, summary] of [
+      [{ model: 'qwen-reasoning' }, /\(qwen\/qwen-reasoning · max · 静默 240s/],
+      [{ provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'low' }, /\(deepseek-official\/deepseek-flash · low · 静默 240s/],
+    ]) {
+      const changed = await client.callTool({ name: 'desk_update_settings', arguments: { dsh } });
+      assert.ok(!changed.isError, JSON.stringify(changed.content));
+      const next = await client.callTool({ name: 'desk_get_state', arguments: {} });
+      assert.match(next.content[0].text, summary);
+    }
   } finally {
     await client.close();
   }

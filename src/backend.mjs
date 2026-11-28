@@ -20,10 +20,15 @@ export const ALLOWED_EFFORTS = new Set([
 ]);
 
 const DSH_MODES = new Set(['read-only', 'workspace-write']);
+export const DSH_OFFICIAL_PROVIDERS = new Set(['deepseek-official', 'deepseek-account']);
+export const DSH_OFFICIAL_EFFORTS = Object.freeze(['off', 'low', 'high', 'max']);
+const DSH_EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+export const DSH_ALLOWED_EFFORTS = new Set(DSH_EFFORT_ORDER);
 const DEFAULT_DSH_SETTINGS = Object.freeze({
   enabled: true,
   provider: 'deepseek-official',
   model: 'deepseek-flash',
+  reasoningEffort: 'high',
   mode: 'workspace-write',
   timeoutSec: 240,
   maxTotalTimeoutSec: 1800,
@@ -38,6 +43,10 @@ const DSH_SETTING_VALIDATORS = {
   enabled: [(value) => typeof value === 'boolean', '必须为布尔值'],
   provider: [(value) => typeof value === 'string' && Boolean(value.trim()), '必须为非空字符串'],
   model: [(value) => typeof value === 'string' && Boolean(value.trim()), '必须为非空字符串'],
+  reasoningEffort: [
+    (value) => typeof value === 'string' && DSH_ALLOWED_EFFORTS.has(value.trim()),
+    `必须为 ${DSH_EFFORT_ORDER.join('、')} 之一`,
+  ],
   mode: [(value) => DSH_MODES.has(value), '必须为 read-only 或 workspace-write'],
   ...TIMEOUT_VALIDATORS,
 };
@@ -222,9 +231,12 @@ function readDshLedger(dshHome) {
   }
 }
 
-function dshEventModels(ledger) {
+function dshModelEvents(ledger) {
   const events = Array.isArray(ledger?.events) ? ledger.events : [];
-  return events.map((event) => typeof event?.model === 'string' ? event.model.trim() : '');
+  return events.map((event) => ({
+    model: typeof event?.model === 'string' ? event.model.trim() : '',
+    provider: typeof event?.provider === 'string' ? event.provider.trim() : '',
+  }));
 }
 
 function yamlScalar(value = '') {
@@ -266,12 +278,14 @@ function yamlSequence(lines) {
 }
 
 function readYamlLines(filePath) {
-  let content;
   try {
-    content = fs.readFileSync(filePath, 'utf8');
+    return parseYamlLines(fs.readFileSync(filePath, 'utf8'));
   } catch {
     return [];
   }
+}
+
+function parseYamlLines(content) {
   const lines = [];
   for (const sourceLine of content.replace(/^\uFEFF/, '').split(/\r?\n/)) {
     const match = sourceLine.match(/^( *)(-[ \t]+)?("(?:\\.|[^"])*"|'(?:''|[^'])*'|[^#:\s][^:]*?):(?:[ \t]+(.*)|$)/);
@@ -283,6 +297,7 @@ function readYamlLines(filePath) {
         sequence: Boolean(dash),
         key: yamlScalar(rawKey.trim()),
         value: yamlScalar(rawValue),
+        rawValue,
       });
     } else {
       const dash = sourceLine.match(/^( *)-(?:[ \t]+#.*)?[ \t]*$/);
@@ -298,6 +313,52 @@ function readDshDesktop(dshHome) {
 
 const DEEPSEEK_MODELS = ['deepseek-flash', 'deepseek-chat', 'deepseek-reasoner'];
 
+function dshDesktopProviders(desktop) {
+  const config = desktop.find((item) => item.get('id')?.value === 'llm-pi-ai')?.get('config');
+  return yamlMap(yamlMap(config?.children ?? []).get('providers')?.children ?? []);
+}
+
+function dshFlowEffortKeys(value = '') {
+  if (!value.startsWith('{')) return [];
+  const keys = [];
+  let depth = 0;
+  let start = 1;
+  for (const { 0: token, index } of value.matchAll(/"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[{}\[\],]/g)) {
+    if (depth === 1 && (token === ',' || token === '}')) {
+      const key = value.slice(start, index).trim().match(/^("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[\w-]+)\s*(?::|$)/)?.[1];
+      if (key) keys.push(yamlScalar(key));
+      if (token === '}') return /^\s*(?:#.*)?$/.test(value.slice(index + 1)) ? keys : [];
+      start = index + 1;
+    }
+    if (token === '{' || token === '[') depth += 1;
+    if (token === '}' || token === ']') depth -= 1;
+  }
+  return [];
+}
+
+function dshDeclaredEfforts(model) {
+  const node = model?.get('reasoningEfforts');
+  if (!node) return [];
+  const entries = node.value ? new Set(dshFlowEffortKeys(node.rawValue)) : yamlMap(node.children);
+  return DSH_EFFORT_ORDER.filter((key) => entries.has(key));
+}
+
+export function readDshDeclaredEfforts(llmYaml, providerId, modelId) {
+  const providers = dshDesktopProviders(yamlSequence(parseYamlLines(llmYaml)));
+  const provider = yamlMap(providers.get(providerId)?.children ?? []);
+  const models = yamlSequence(provider.get('models')?.children ?? []);
+  return dshDeclaredEfforts(models.find((model) => model.get('id')?.value === modelId));
+}
+
+function dshCatalogModel(provider, id, name = id, model) {
+  const official = DSH_OFFICIAL_PROVIDERS.has(provider);
+  const efforts = official ? [...DSH_OFFICIAL_EFFORTS] : dshDeclaredEfforts(model);
+  return {
+    id, name, reasoningSupported: efforts.length > 0, efforts,
+    defaultEffort: efforts.includes('high') ? 'high' : (efforts[0] ?? null),
+  };
+}
+
 export function readDshCatalog(dshHome) {
   const home = resolveDshHome(dshHome);
   const desktop = readDshDesktop(home);
@@ -308,34 +369,39 @@ export function readDshCatalog(dshHome) {
   }
 
   const deepseek = getProvider('deepseek-official', 'DeepSeek 官方');
-  for (const id of DEEPSEEK_MODELS) deepseek.models.set(id, { id, name: id });
+  for (const id of DEEPSEEK_MODELS) deepseek.models.set(id, dshCatalogModel(deepseek.id, id));
 
-  const llmConfig = desktop.find((item) => item.get('id')?.value === 'llm-pi-ai')?.get('config');
-  const providersNode = yamlMap(llmConfig?.children ?? []).get('providers');
-  for (const [id, entry] of yamlMap(providersNode?.children ?? [])) {
+  for (const [id, entry] of dshDesktopProviders(desktop)) {
     const providerConfig = yamlMap(entry.children);
     const provider = getProvider(id, providerConfig.get('displayName')?.value || id);
     for (const model of yamlSequence(providerConfig.get('models')?.children ?? [])) {
       const modelId = model.get('id')?.value;
-      if (modelId) provider.models.set(modelId, { id: modelId, name: model.get('name')?.value || modelId });
+      if (modelId) provider.models.set(modelId, dshCatalogModel(id, modelId, model.get('name')?.value || modelId, model));
     }
-  }
-
-  for (const id of dshEventModels(readDshLedger(home))) {
-    const provider = /qwen/i.test(id)
-      ? getProvider('qwen', 'Qwen（千问 / 兼容渠道）')
-      : DEEPSEEK_MODELS.includes(id) ? deepseek : null;
-    if (provider && !provider.models.has(id)) provider.models.set(id, { id, name: id });
   }
 
   const defaultConfig = desktop.find((item) => item.get('id')?.value === 'agent-default-model')?.get('config');
   const desktopConfig = yamlMap(defaultConfig?.children ?? []);
   const provider = desktopConfig.get('provider')?.value;
   const model = desktopConfig.get('model')?.value;
+  const reasoningEffort = desktopConfig.get('reasoningEffort')?.value;
+
+  const addDiscoveredModel = (providerId, modelId) => {
+    const displayName = providerId === 'qwen' ? 'Qwen（千问 / 兼容渠道）' : providerId;
+    const entry = getProvider(providerId, displayName);
+    if (!entry.models.has(modelId)) entry.models.set(modelId, dshCatalogModel(providerId, modelId));
+  };
+  if (model && DSH_OFFICIAL_PROVIDERS.has(provider)) addDiscoveredModel(provider, model);
+  for (const event of dshModelEvents(readDshLedger(home))) {
+    const providerId = event.provider || (/qwen/i.test(event.model) ? 'qwen' :
+      DEEPSEEK_MODELS.includes(event.model) ? deepseek.id : '');
+    if (providerId && event.model) addDiscoveredModel(providerId, event.model);
+  }
+
   return {
     dshHome: home,
     installed: fs.statSync(home, { throwIfNoEntry: false })?.isDirectory() ?? false,
-    desktopDefault: provider && model ? { provider, model } : null,
+    desktopDefault: provider && model ? { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) } : null,
     providers: [...byId.values()].map((entry) => ({ ...entry, models: [...entry.models.values()] })),
   };
 }
@@ -399,7 +465,7 @@ export function readDshUsage(dshHome) {
     balance,
     todayUsage,
     date: typeof ledger?.date === 'string' && ledger.date.trim() ? ledger.date.trim() : null,
-    recentModels: [...new Set(dshEventModels(ledger).slice(-10).reverse().filter(Boolean))],
+    recentModels: [...new Set(dshModelEvents(ledger).slice(-10).reverse().map(({ model }) => model).filter(Boolean))],
     pricingTier: getDeepSeekPricingTier(),
     source: 'local-ledger',
     warning: null,

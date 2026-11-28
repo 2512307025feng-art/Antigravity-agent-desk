@@ -33,7 +33,7 @@
         <span class="status-dot off" id="statusDot" aria-hidden="true"></span><span>Codex (GPT)</span>
       </button>
       <button type="button" class="agent-tab" id="dshTab" role="tab" aria-selected="false" aria-controls="dshPanel" tabindex="-1">
-        <span class="status-dot off" id="dshStatusDot" aria-hidden="true"></span><span>DSH (DeepSeek / Qwen)</span>
+        <span class="status-dot off" id="dshStatusDot" aria-hidden="true"></span><span>DeepSeek Harness</span>
       </button>
     </div>
 
@@ -278,6 +278,14 @@
             <label class="field-label" for="dshModelSelect">模型（Model）</label>
             <select class="select-box" id="dshModelSelect" aria-describedby="dshDesktopHint" disabled></select>
             <span class="field-hint dsh-desktop-hint" id="dshDesktopHint"></span>
+          </div>
+          <div class="field full" id="dshEffortField">
+            <div class="field-label-row">
+              <span class="field-label" id="dshEffortLabel">推理强度（Reasoning Effort）</span>
+              <span class="field-hint" id="dshEffortHint">官方默认：high</span>
+            </div>
+            <div class="effort-bar dsh-effort-bar" id="dshEffortBar" role="group" aria-labelledby="dshEffortLabel"></div>
+            <div class="effort-desc" id="dshEffortDesc">选择推理档位以平衡响应速度与思考深度。</div>
           </div>
           <div class="field">
             <label class="field-label" for="dshTimeoutSelect">无输出静默超时</label>

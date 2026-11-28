@@ -33,6 +33,9 @@
   --text-muted: #9A90A8;
   --text-on-plum: #FFFFFF;
   --text-on-plum-soft: rgba(255, 255, 255, 0.84);
+  --disabled-pill-bg: #EEEEEF;
+  --disabled-pill-border: #D6D6D8;
+  --disabled-pill-text: #77777A;
 
   --shadow-card: 0 2px 14px rgba(84, 67, 112, 0.055);
   --shadow-hero: 0 4px 18px rgba(95, 79, 120, 0.09);
@@ -129,6 +132,9 @@
   --text-primary: #F4EEF9;
   --text-secondary: #C6B9D6;
   --text-muted: #A597B5;
+  --disabled-pill-bg: #323235;
+  --disabled-pill-border: #49494D;
+  --disabled-pill-text: #A0A0A4;
   --shadow-card: 0 2px 16px rgba(0, 0, 0, 0.24);
   --shadow-hero: 0 8px 24px rgba(0, 0, 0, 0.36);
   --shadow-active: 0 3px 10px rgba(0, 0, 0, 0.22);
@@ -999,7 +1005,7 @@ html, body {
   transition: all 0.16s ease;
 }
 
-.effort-pill:hover {
+.effort-pill:hover:where(:enabled) {
   border-color: var(--plum-500);
   color: var(--plum-700);
 }
@@ -1011,6 +1017,27 @@ html, body {
   box-shadow: var(--shadow-active);
 }
 
+.effort-pill:disabled,
+.dsh-effort-bar.is-disabled .effort-pill {
+  background: var(--disabled-pill-bg);
+  border-color: var(--disabled-pill-border);
+  color: var(--disabled-pill-text);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+.dsh-effort-bar .effort-pill span {
+  display: block;
+  margin-top: 1px;
+  font-size: 10px;
+  font-weight: 500;
+  opacity: 0.82;
+}
+
+#dshEffortField.is-disabled .effort-desc {
+  opacity: 0.78;
+}
+
 .dsh-mode-bar .effort-pill span {
   display: block;
   font-size: 11px;
@@ -1018,7 +1045,7 @@ html, body {
   overflow-wrap: anywhere;
 }
 
-#dshPanel :disabled {
+#dshPanel :disabled:not(.effort-pill) {
   opacity: 0.56;
   cursor: not-allowed;
 }
