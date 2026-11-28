@@ -6,7 +6,8 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const pluginId = 'codex-sol-desk';
+const pluginId = 'antigravity-codex-dsh-desk';
+const LEGACY_PLUGIN_ID = 'codex-sol-desk';
 const pluginsDir = path.join(os.homedir(), '.gemini', 'config', 'plugins');
 const files = ['mcp_config.json', 'package.json', 'package-lock.json', 'README.md', 'LICENSE', 'plugin.json'];
 const directories = ['assets', 'bin', 'rules', 'scripts', 'skills', 'src', 'tests'];
@@ -19,7 +20,7 @@ const npmArgs = ['install', '--include=dev', '--no-audit', '--no-fund'];
 const buildScript = 'scripts/build-ui.mjs';
 
 function printHelp() {
-  console.log(`Antigravity Codex · DSH Desk 安装器
+  console.log(`Antigravity-codex-dsh-desk 安装器
 
 用法  npx -y github:nianuo/Antigravity-codex-dsh-desk [选项]
 
@@ -152,6 +153,7 @@ function replaceEntries(entries, target, staging, backup) {
     for (const name of entries) {
       const destination = path.join(target, name);
       if (stat(destination)) {
+        if (name === 'data') continue;
         fs.renameSync(destination, path.join(backup, name));
         saved.push(name);
       }
@@ -163,15 +165,24 @@ function replaceEntries(entries, target, staging, backup) {
     for (const name of saved.reverse()) fs.renameSync(path.join(backup, name), path.join(target, name));
     throw error;
   }
+  return installed;
+}
+
+function findLegacyData(target) {
+  const parent = path.dirname(target);
+  if (path.relative(resolveOnDisk(pluginsDir), parent) || stat(path.join(target, 'data'))) return null;
+  const legacyData = path.join(parent, LEGACY_PLUGIN_ID, 'data');
+  return stat(legacyData)?.isDirectory() ? legacyData : null;
 }
 
 function install(target, inPlace, options) {
   const { version } = JSON.parse(fs.readFileSync(path.join(pkgRoot, 'package.json'), 'utf8'));
   // npm omits package-lock.json from packed sources. npm install recreates it when needed.
   const hasSourceLock = stat(path.join(pkgRoot, 'package-lock.json'))?.isFile();
-  const entries = [...files.filter((name) => hasSourceLock || name !== 'package-lock.json'), ...directories];
+  const entries = inPlace ? [] : [...files.filter((name) => hasSourceLock || name !== 'package-lock.json'), ...directories];
+  const plannedLegacyData = findLegacyData(target);
 
-  console.log(`\nAntigravity Codex · DSH Desk v${version}\n目标目录  ${target}`);
+  console.log(`\nAntigravity-codex-dsh-desk v${version}\n目标目录  ${target}`);
   if (options.dryRun) console.log('预览模式');
   if (inPlace) console.log('目标是当前包目录，跳过文件复制。');
   if (!inPlace && options.dryRun) {
@@ -179,8 +190,9 @@ function install(target, inPlace, options) {
       const verb = stat(path.join(target, name)) ? '替换' : '复制';
       console.log(`  ${verb} ${name}${directories.includes(name) ? '/' : ''}`);
     }
-    console.log('  保留 data/');
   }
+  if (options.dryRun && plannedLegacyData) console.log(`  将迁移旧版个人配置：${plannedLegacyData} → ${path.join(target, 'data')}`);
+  else if (options.dryRun && !inPlace) console.log('  保留 data/');
   if (options.skipNpm) {
     console.log('跳过依赖安装和 UI 构建。');
   } else {
@@ -188,7 +200,8 @@ function install(target, inPlace, options) {
   }
   if (options.dryRun) return;
 
-  if (inPlace) {
+  let migrated = false;
+  if (inPlace && !plannedLegacyData) {
     if (!options.skipNpm) build(target);
     console.log('已处理当前包目录。');
   } else {
@@ -201,7 +214,9 @@ function install(target, inPlace, options) {
       try {
         fs.mkdirSync(backup);
         copyEntries(entries, staging);
-        if (!options.skipNpm) {
+        if (!options.skipNpm && inPlace) {
+          build(target);
+        } else if (!options.skipNpm) {
           const oldLock = path.join(target, 'package-lock.json');
           if (!hasSourceLock && stat(oldLock)?.isFile()) {
             fs.copyFileSync(oldLock, path.join(staging, 'package-lock.json'));
@@ -210,7 +225,12 @@ function install(target, inPlace, options) {
           entries.push(...generated);
           if (!hasSourceLock && stat(path.join(staging, 'package-lock.json'))) entries.push('package-lock.json');
         }
-        replaceEntries(entries, target, staging, backup);
+        const legacyData = findLegacyData(target);
+        if (legacyData) {
+          fs.cpSync(legacyData, path.join(staging, 'data'), { recursive: true, verbatimSymlinks: true });
+          entries.unshift('data');
+        }
+        migrated = replaceEntries(entries, target, staging, backup).includes('data');
         committed = true;
       } finally {
         if (committed || !stat(backup) || fs.readdirSync(backup).length === 0) {
@@ -219,10 +239,12 @@ function install(target, inPlace, options) {
           console.error(`升级前的文件备份位于 ${backup}`);
         }
       }
-      console.log(upgrade ? '已完成无损升级，原有 data/ 个人配置已保留。' : '已完成全新安装。');
+      if (inPlace) console.log('已处理当前包目录。');
+      else console.log(upgrade ? '已完成无损升级，原有 data/ 个人配置已保留。' : '已完成全新安装。');
     });
   }
-  console.log('在 Antigravity 侧边栏打开「子代理控制台」。若应用已开启，重启应用或在 MCP Servers 设置中刷新 codex-sol-desk_desk。');
+  if (migrated) console.log(`已迁移旧版个人配置。确认设置和壁纸后，可手动移除旧目录 ${LEGACY_PLUGIN_ID}，避免侧边栏重复。`);
+  console.log(`在 Antigravity 侧边栏打开「子代理控制台」。若应用已开启，重启应用或在 MCP Servers 设置中刷新 ${pluginId}_desk。`);
 }
 
 function uninstall(target, inPlace, options) {

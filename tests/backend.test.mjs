@@ -8,6 +8,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import {
   DEFAULT_BANNER_POSITION,
   PLUGIN_ROOT,
+  detectAgentAvailability,
   getDashboardState,
   getDeepSeekPricingTier,
   readBannerDataUrl,
@@ -26,7 +27,7 @@ import {
   updateSettings,
 } from '../src/backend.mjs';
 
-const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-sol-desk-test-'));
+const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'antigravity-codex-dsh-desk-test-'));
 const TEST_HOMES = Object.freeze({
   CODEX_HOME: path.join(TEST_ROOT, 'codex'),
   DSH_HOME: path.join(TEST_ROOT, 'dsh'),
@@ -454,6 +455,66 @@ test('syncGlobalConfig edits top-level keys only and preserves all sections verb
   assert.throws(() => syncGlobalConfig(fakeCodex, { ...options, fastMode: 'true' }), /fastMode/);
 });
 
+test('agent availability reports CLI and local data independently', () => {
+  const codexHome = freshDir('detect-codex');
+  const dshHome = freshDir('detect-dsh');
+  const options = { codexHome, dshHome, codexInstalled: false, dshInstalled: true };
+  assert.deepEqual(detectAgentAvailability(options), {
+    codex: { installed: false, hasLocalData: false },
+    dsh: { installed: true, hasLocalData: false },
+  });
+
+  fs.mkdirSync(path.join(codexHome, 'sessions'));
+  fs.writeFileSync(path.join(dshHome, '.credentials.yaml'), '');
+  assert.deepEqual(detectAgentAvailability(options), {
+    codex: { installed: false, hasLocalData: true },
+    dsh: { installed: true, hasLocalData: true },
+  });
+});
+
+for (const [name, codexInstalled, dshInstalled] of [
+  ['DSH only', false, true],
+  ['Codex only', true, false],
+  ['both CLIs', true, true],
+  ['neither CLI', false, false],
+]) {
+  test('dashboard initializes settings with ' + name, async () => {
+    const dataDir = freshDir('first-settings');
+    const availability = {
+      codex: { installed: codexInstalled, hasLocalData: codexInstalled },
+      dsh: { installed: dshInstalled, hasLocalData: dshInstalled },
+    };
+    const state = await getDashboardState(dataDir, { availability });
+    const file = path.join(dataDir, 'settings.json');
+    assert.deepEqual(state.availability, availability);
+    if (codexInstalled !== dshInstalled) {
+      assert.equal(state.settings.enabled, codexInstalled);
+      assert.equal(state.settings.dsh.enabled, dshInstalled);
+      assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), state.settings);
+    } else {
+      assert.equal(state.settings.enabled, true);
+      assert.equal(state.settings.dsh.enabled, true);
+      assert.equal(fs.existsSync(file), false);
+    }
+  });
+}
+
+test('dashboard preserves manually saved settings when only one CLI is installed', async () => {
+  const dataDir = freshDir('saved-settings');
+  const file = path.join(dataDir, 'settings.json');
+  const saved = '{ "enabled": true, "theme": "ink", "dsh": { "enabled": false } }\r\n';
+  fs.writeFileSync(file, saved);
+  const state = await getDashboardState(dataDir, {
+    availability: {
+      codex: { installed: false, hasLocalData: false },
+      dsh: { installed: true, hasLocalData: true },
+    },
+  });
+  assert.equal(state.settings.enabled, true);
+  assert.equal(state.settings.dsh.enabled, false);
+  assert.equal(fs.readFileSync(file, 'utf8'), saved);
+});
+
 test('dashboard compares explicit tiers and sync inserts a missing tier before the tables', async () => {
   const codexHome = freshDir('codex-toml-no-tier');
   const dataDir = freshDir('dashboard-settings');
@@ -462,7 +523,8 @@ test('dashboard compares explicit tiers and sync inserts a missing tier before t
   const tables = '[profiles.custom]\r\nservice_tier = "default"\n';
   fs.writeFileSync(cfgPath, top + tables);
   const settings = updateSettings(dataDir, { fastMode: true });
-  const getState = () => getDashboardState(dataDir, { codexHome, dshHome: dataDir });
+  const availability = detectAgentAvailability({ codexHome, dshHome: dataDir, codexInstalled: true, dshInstalled: false });
+  const getState = () => getDashboardState(dataDir, { codexHome, dshHome: dataDir, availability });
   const unsynced = await getState();
   assert.equal(unsynced.globalConfig.serviceTier, null);
   assert.equal(unsynced.globalConfig.inSync, true);
@@ -538,18 +600,25 @@ test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and to
   const client = new Client({ name: 'test-client', version: '1.0.0' });
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [serverPath, `--data-dir=${dataDir}`],
-    env: { ...TEST_HOMES, CODEX_DESK_APP_HTML: appHtmlPath },
+    args: [serverPath],
+    env: {
+      ...TEST_HOMES,
+      AGENT_DESK_DATA_DIR: dataDir,
+      AGENT_DESK_APP_HTML: appHtmlPath,
+      CODEX_BIN: process.execPath,
+      DSH_CLI_PATH: process.execPath,
+    },
   });
 
   try {
     await client.connect(transport, { timeout: 15_000 });
-    assert.equal(client.getServerVersion().name, 'codex-sol-desk');
+    assert.equal(client.getServerVersion().name, 'antigravity-codex-dsh-desk');
+    assert.equal(client.getServerVersion().version, '1.3.0');
 
     const toolsRes = await client.listTools();
-    const openTool = toolsRes.tools.find((t) => t.name === 'open_codex_desk');
-    assert.ok(openTool, 'open_codex_desk should be registered');
-    assert.equal(openTool._meta?.ui?.resourceUri, 'ui://codex-sol-desk/app.html');
+    const openTool = toolsRes.tools.find((t) => t.name === 'open_agent_desk');
+    assert.ok(openTool, 'open_agent_desk should be registered');
+    assert.equal(openTool._meta?.ui?.resourceUri, 'ui://antigravity-codex-dsh-desk/app.html');
     const entrypoints = openTool._meta?.['com.google.antigravity/ui']?.entrypoints || [];
     assert.ok(entrypoints.some((e) => e.type === 'aux_pane' && e.title === '子代理控制台'));
     assert.ok(entrypoints.some((e) => e.type === 'global' && e.title === '子代理控制台'));
@@ -562,11 +631,12 @@ test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and to
     assert.equal(appOnlyTool.inputSchema.properties.fastMode.type, 'boolean');
 
     const resourcesRes = await client.listResources();
-    const uiRes = resourcesRes.resources.find((r) => r.uri === 'ui://codex-sol-desk/app.html');
+    const uiRes = resourcesRes.resources.find((r) => r.uri === 'ui://antigravity-codex-dsh-desk/app.html');
     assert.ok(uiRes, 'UI resource must be listed');
+    assert.equal(uiRes.name, 'antigravity-codex-dsh-desk-ui');
     assert.equal(uiRes.mimeType, 'text/html;profile=mcp-app');
 
-    const readRes = await client.readResource({ uri: 'ui://codex-sol-desk/app.html' });
+    const readRes = await client.readResource({ uri: 'ui://antigravity-codex-dsh-desk/app.html' });
     assert.equal(readRes.contents[0].mimeType, 'text/html;profile=mcp-app');
     assert.ok(readRes.contents[0].text.includes('子代理控制台'));
     assert.ok(readRes.contents[0].text.includes('Codex (GPT)'));
@@ -576,6 +646,7 @@ test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and to
     assert.ok(readRes.contents[0].text.includes(`id="bannerImg" src="${bannerSrc}"`));
     for (const id of [
       'fastSpeedToggle', 'fastSpeedTrack', 'fastSpeedBadge', 'fastSpeedDesc',
+      'codexMissingNotice', 'dshMissingNotice',
       'dshUpdatedLabel', 'dshSourceBadge', 'btnRefreshDsh', 'dshRefreshIcon',
       'dshWarningNotice', 'dshPricingBadge', 'dshPricingDetail', 'dshBalanceBreakdown',
     ]) {
@@ -620,7 +691,12 @@ test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and to
     assert.equal(updateRes.structuredContent.settings.fastMode, true);
     assert.deepEqual(updateRes.structuredContent.settings.dsh, expectedDsh);
 
-    const callRes = await client.callTool({ name: 'open_codex_desk', arguments: {} });
+    const callRes = await client.callTool({ name: 'open_agent_desk', arguments: {} });
+    assert.deepEqual(callRes.structuredContent.availability, {
+      codex: { installed: true, hasLocalData: true },
+      dsh: { installed: true, hasLocalData: true },
+    });
+    assert.equal(callRes.structuredContent.dataDir, dataDir);
     assert.equal(callRes.structuredContent.settings.model, 'gpt-6.2-sol');
     assert.equal(callRes.structuredContent.settings.maxTotalTimeoutSec, 900);
     assert.equal(callRes.structuredContent.codexHome, TEST_HOMES.CODEX_HOME);

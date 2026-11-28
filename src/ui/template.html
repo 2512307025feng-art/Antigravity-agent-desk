@@ -63,6 +63,9 @@
       </section>
 
     <!-- Disabled / Warning Notice -->
+    <div class="notice-bar warn" id="codexMissingNotice" role="status">
+      未检测到本机 Codex CLI。如果仅使用 DSH，保持本页开关关闭即可，不影响 DSH 正常运行。
+    </div>
     <div class="notice-bar" id="disabledNotice">
       <span>Codex 委派开关已关闭：Antigravity 调用 Codex 时将直接拦截并提示停用，不消耗额度。</span>
     </div>
@@ -230,6 +233,9 @@
         </div>
       </section>
 
+      <div class="notice-bar warn" id="dshMissingNotice" role="status">
+        未检测到本机 DSH（DeepSeek Harness）CLI。如果仅使用 Codex，保持本页开关关闭即可，不影响 Codex 正常运行。
+      </div>
       <div class="notice-bar" id="dshDisabledNotice">
         <span>DSH 子代理已停用，Antigravity 将拦截 DSH / Qwen 调用。</span>
       </div>

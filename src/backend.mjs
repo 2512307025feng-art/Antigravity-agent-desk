@@ -862,26 +862,37 @@ export function readLocalSessionQuota(codexHome) {
   });
 }
 
+const CLI_PROBE_TIMEOUT_MS = 5000;
+const CLI_MISS_CACHE_MS = 30_000;
+const CLI_PROBE_OPTIONS = { encoding: 'utf8', windowsHide: true, timeout: CLI_PROBE_TIMEOUT_MS };
+
 let cachedCodexBinary = null;
+let cachedDshBinary = null;
+let codexLastMissingAt = -Infinity;
+let dshLastMissingAt = -Infinity;
+
+function isCliFile(file) {
+  try {
+    return Boolean(file && fs.statSync(file, { throwIfNoEntry: false })?.isFile());
+  } catch {
+    return false;
+  }
+}
+
+function findCliOnPath(name) {
+  const command = process.platform === 'win32' ? 'where.exe' : 'which';
+  const result = spawnSync(command, [name], CLI_PROBE_OPTIONS);
+  if (result.status !== 0) return null;
+  return result.stdout.split(/\r?\n/).map((line) => line.trim()).find(isCliFile) ?? null;
+}
 
 function findCodexBinary() {
-  if (cachedCodexBinary && fs.existsSync(cachedCodexBinary)) {
-    return cachedCodexBinary;
-  }
+  if (isCliFile(process.env.CODEX_BIN)) return process.env.CODEX_BIN;
+  if (isCliFile(cachedCodexBinary)) return cachedCodexBinary;
+  if (Date.now() - codexLastMissingAt < CLI_MISS_CACHE_MS) return null;
 
-  if (process.env.CODEX_BIN && fs.existsSync(process.env.CODEX_BIN)) {
-    cachedCodexBinary = process.env.CODEX_BIN;
-    return cachedCodexBinary;
-  }
-
-  const whereRes = spawnSync('where.exe', ['codex'], { encoding: 'utf8', windowsHide: true });
-  if (whereRes.status === 0 && whereRes.stdout) {
-    const first = whereRes.stdout.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
-    if (first && fs.existsSync(first)) {
-      cachedCodexBinary = first;
-      return first;
-    }
-  }
+  cachedCodexBinary = findCliOnPath('codex');
+  if (cachedCodexBinary) return cachedCodexBinary;
 
   // Query MSIX / Store package dynamically because WindowsApps rejects readdirSync for standard users
   // and auto-updates change the versioned folder name.
@@ -894,7 +905,7 @@ function findCodexBinary() {
         '-Command',
         "(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation",
       ],
-      { encoding: 'utf8', windowsHide: true, timeout: 5000 },
+      CLI_PROBE_OPTIONS,
     );
     if (psRes.status === 0 && psRes.stdout) {
       const installDir = psRes.stdout.trim();
@@ -936,7 +947,67 @@ function findCodexBinary() {
       return npmBin;
     }
   }
+  codexLastMissingAt = Date.now();
   return null;
+}
+
+function findWindowsDshBinary() {
+  const cliPath = path.join('resources', 'runtime', 'cli', 'bin', 'dsh.cmd');
+  const query = [
+    '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)',
+    "$keys = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*', " +
+      "'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*', " +
+      "'HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'",
+    '$installs = Get-ItemProperty -Path $keys -ErrorAction SilentlyContinue | ' +
+      'Where-Object { $_.DisplayName -like "*DeepSeek*" }',
+    'foreach ($install in $installs) {',
+    '  $location = [Environment]::ExpandEnvironmentVariables(([string]$install.InstallLocation).Trim().Trim([char]34))',
+    "  $icon = ([string]$install.DisplayIcon).Trim() -replace ',\\s*-?\\d+\\s*$', ''",
+    '  $iconPath = [Environment]::ExpandEnvironmentVariables($icon.Trim().Trim([char]34))',
+    '  $iconDir = if ($iconPath) { try { [IO.Path]::GetDirectoryName($iconPath) } catch {} }',
+    '  foreach ($dir in @($location, $iconDir)) {',
+    '    if (!$dir) { continue }',
+    "    $candidate = Join-Path $dir 'resources\\runtime\\cli\\bin\\dsh.cmd' -ErrorAction SilentlyContinue",
+    '    if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { $candidate; exit 0 }',
+    '  }',
+    '}',
+  ].join('\n');
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query], CLI_PROBE_OPTIONS);
+  if (result.status === 0 && isCliFile(result.stdout.trim())) return result.stdout.trim();
+
+  const { LOCALAPPDATA, ProgramFiles, ProgramW6432 } = process.env;
+  const programs = LOCALAPPDATA && path.join(LOCALAPPDATA, 'Programs');
+  return [programs, ProgramFiles, ProgramW6432].filter(Boolean)
+    .map((root) => path.join(root, 'DeepSeek Harness', cliPath))
+    .find(isCliFile) ?? null;
+}
+
+function findDshBinary() {
+  if (isCliFile(process.env.DSH_CLI_PATH)) return process.env.DSH_CLI_PATH;
+  if (isCliFile(cachedDshBinary)) return cachedDshBinary;
+  if (Date.now() - dshLastMissingAt < CLI_MISS_CACHE_MS) return null;
+
+  cachedDshBinary = findCliOnPath('dsh');
+  if (!cachedDshBinary && process.platform === 'win32') cachedDshBinary = findWindowsDshBinary();
+  if (!cachedDshBinary) dshLastMissingAt = Date.now();
+  return cachedDshBinary;
+}
+
+export function detectAgentAvailability({ codexHome, dshHome, codexInstalled, dshInstalled } = {}) {
+  const codexDir = resolveCodexHome(codexHome);
+  const dshDir = resolveDshHome(dshHome);
+  return {
+    codex: {
+      installed: typeof codexInstalled === 'boolean' ? codexInstalled : Boolean(findCodexBinary()),
+      hasLocalData: ['config.toml', 'models_cache.json', 'sessions']
+        .some((name) => fs.existsSync(path.join(codexDir, name))),
+    },
+    dsh: {
+      installed: typeof dshInstalled === 'boolean' ? dshInstalled : Boolean(findDshBinary()),
+      hasLocalData: ['.credentials.yaml', path.join('profiles', 'desktop', 'cordis.patch.yml'), '.dshw-usage.json']
+        .some((name) => fs.existsSync(path.join(dshDir, name))),
+    },
+  };
 }
 
 function killProcessTree(child) {
@@ -1131,7 +1202,7 @@ async function queryLiveQuotaViaAppServer(codexHome) {
       id: 1,
       method: 'initialize',
       params: {
-        clientInfo: { name: 'codex-sol-desk', version: '1.0.0' },
+        clientInfo: { name: 'antigravity-codex-dsh-desk', version: '1.3.0' },
         capabilities: {},
       },
     });
@@ -1272,10 +1343,28 @@ export function saveBannerDataUrl(dataDir, dataUrl, position = CUSTOM_BANNER_POS
   return `data:${mime};base64,${buffer.toString('base64')}`;
 }
 
-export async function getDashboardState(dataDir, { refreshQuota = false, refreshDshBalance = false, codexHome, dshHome } = {}) {
+function readOrInitializeSettings(dataDir, availability) {
+  const file = path.join(dataDir, 'settings.json');
+  const { codex, dsh } = availability;
+  if (codex.installed !== dsh.installed && !fs.existsSync(file)) {
+    const settings = sanitizeSettings({ enabled: codex.installed, dsh: { enabled: dsh.installed } });
+    try {
+      fs.writeFileSync(file, JSON.stringify(settings, null, 2) + '\n', { flag: 'wx' });
+      return settings;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+  }
+  return readSettings(dataDir);
+}
+
+export async function getDashboardState(dataDir, {
+  refreshQuota = false, refreshDshBalance = false, codexHome, dshHome, availability,
+} = {}) {
   const resolvedDataDir = ensureDataDir(dataDir);
   const resolvedCodexHome = resolveCodexHome(codexHome);
-  const settings = readSettings(resolvedDataDir);
+  const resolvedAvailability = availability || detectAgentAvailability({ codexHome: resolvedCodexHome, dshHome });
+  const settings = readOrInitializeSettings(resolvedDataDir, resolvedAvailability);
   const models = readModelsCatalog(resolvedCodexHome);
   const globalRaw = readGlobalConfig(resolvedCodexHome);
   const globalConfig = {
@@ -1294,6 +1383,7 @@ export async function getDashboardState(dataDir, { refreshQuota = false, refresh
 
   return {
     settings,
+    availability: resolvedAvailability,
     dshCatalog: readDshCatalog(dshHome),
     dshUsage: liveDshUsage ?? readDshUsage(dshHome),
     globalConfig,

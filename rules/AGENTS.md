@@ -1,11 +1,11 @@
 # 双子代理（Codex + DSH / Qwen）协同分工与省额规范
 
-当 `codex-sol-desk` 插件处于启用状态时，读取 `~/.gemini/config/plugins/codex-sol-desk/data/settings.json` 并遵循以下协同规则。
+当 `antigravity-codex-dsh-desk` 插件处于启用状态时，读取 `~/.gemini/config/plugins/antigravity-codex-dsh-desk/data/settings.json` 并遵循以下协同规则。
 
 1. **严守分工，减少主模型输出消耗**：
    - **主模型（Antigravity）**负责：需求拆解、精简设计/审美规范、架构契约、任务切片与并发调度、最终验收；
-   - **Codex 子代理**（`enabled` 不为 `false` 时，经 `~/.gemini/config/plugins/codex-sol-desk/scripts/run-codex-sol.ps1` 调用）负责复杂多文件工程实现、重型代码重构、测试生成与批量脚本修改。
-   - **DSH 子代理（DeepSeek / Qwen）**（`dsh.enabled` 不为 `false` 时，经 `~/.gemini/config/plugins/codex-sol-desk/scripts/run-dsh-agent.ps1` 调用）承担**可并发的简单独立任务**（如只读信息抽取/多目标核对、互不冲突的独立小脚本或素材生成、轻量改写及用户指定的 DeepSeek/千问任务），可按需与 Codex 并行或同时派发 **2–4 路短生命周期并发实例**提速：
+   - **Codex 子代理**（`enabled` 不为 `false` 时，经 `~/.gemini/config/plugins/antigravity-codex-dsh-desk/scripts/run-codex-sol.ps1` 调用）负责复杂多文件工程实现、重型代码重构、测试生成与批量脚本修改。
+   - **DSH 子代理（DeepSeek / Qwen）**（`dsh.enabled` 不为 `false` 时，经 `~/.gemini/config/plugins/antigravity-codex-dsh-desk/scripts/run-dsh-agent.ps1` 调用）承担**可并发的简单独立任务**（如只读信息抽取/多目标核对、互不冲突的独立小脚本或素材生成、轻量改写及用户指定的 DeepSeek/千问任务），可按需与 Codex 并行或同时派发 **2–4 路短生命周期并发实例**提速：
      - **即用即消**：默认不复用常驻会话（不传 `-SessionId`），单次任务完成后即结束释放，绝不堆积常驻子代理（若使用内置子代理包装也需在单轮结束后销毁/不常驻）。
      - **写隔离**：并发实例绝不同时写入同一个文件（尤其是同一 `.pptx` 等聚合产出），只读任务用 `-Mode read-only`，写任务严格隔离到各自独立路径后再统一汇总。
    - 即使是前端页面，主模型也优先输出精简配色/布局/交互规格交由子代理编码，主模型只做效果审查与局部微调，**不要越俎代庖自己吐出数百行代码**。

@@ -11,12 +11,13 @@ const EFFORT_LABELS = {
   ultra: { zh: '终极', desc: '最高深度推理并启用自动任务拆解委派。' },
 };
 
-const app = new App({ name: 'codex-sol-desk', version: '1.0.0' }, {});
+const app = new App({ name: 'antigravity-codex-dsh-desk', version: '1.3.0' }, {});
 let state = null;
 let busy = false;
 let toastTimer = null;
 let countdownTimer = null;
 let userPickedTheme = false;
+let userPickedAgentTab = false;
 let refreshingDshPricing = false;
 let dshPricingDay;
 const beijingDay = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short' });
@@ -499,7 +500,14 @@ function render(nextState, keepDshUsage = false) {
   state = nextState;
   dshPricingDay = beijingDay.format(new Date(state.serverTime));
 
-  const { settings, globalConfig, models, quota, codexHome } = state;
+  const { settings, globalConfig, models, quota, codexHome, availability } = state;
+  const codexMissing = availability?.codex?.installed === false;
+  const dshMissing = availability?.dsh?.installed === false;
+  $('codexMissingNotice').classList.toggle('show', codexMissing);
+  $('dshMissingNotice').classList.toggle('show', dshMissing);
+  if (!userPickedAgentTab && codexMissing && availability?.dsh?.installed === true) {
+    selectAgentTab($('dshTab'));
+  }
 
   // Master switch
   const enabled = Boolean(settings.enabled);
@@ -730,7 +738,10 @@ function syncHostTheme(ctx) {
 
 // Event bindings
 agentTabs.forEach((tab, index) => {
-  tab.addEventListener('click', () => selectAgentTab(tab));
+  tab.addEventListener('click', () => {
+    userPickedAgentTab = true;
+    selectAgentTab(tab);
+  });
   tab.addEventListener('keydown', (event) => {
     let target;
     if (event.key === 'Home') target = agentTabs[0];
@@ -738,6 +749,7 @@ agentTabs.forEach((tab, index) => {
     else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') target = agentTabs[1 - index];
     else return;
     event.preventDefault();
+    userPickedAgentTab = true;
     selectAgentTab(target);
     target.focus();
   });

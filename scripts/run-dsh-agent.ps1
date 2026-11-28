@@ -35,11 +35,11 @@ if ($SettingsPath -and (Test-Path -LiteralPath $SettingsPath -PathType Leaf)) {
     try {
         $desk = (Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json).dsh
     } catch {
-        Write-Warning "读取 DSH 面板配置失败，使用默认参数。"
+        Write-Warning "读取子代理控制台配置失败，使用默认参数。"
     }
 }
 if ($desk.enabled -is [bool] -and -not $desk.enabled) {
-    [Console]::Error.WriteLine("DSH（DeepSeek / Qwen）子代理已在花月面板中关闭（dsh.enabled=false）。")
+    [Console]::Error.WriteLine("DSH（DeepSeek / Qwen）子代理已在子代理控制台中关闭（dsh.enabled=false）。")
     exit 42
 }
 
@@ -185,14 +185,14 @@ if ([System.IO.Path]::GetExtension($resolvedDshPath) -in @(".cmd", ".bat")) {
     # Use one cmd.exe expansion pass with quoted arguments and delayed expansion disabled.
     if ($SessionId -match '["\x00-\x1f]') { throw "会话 ID 不能包含引号或控制字符。" }
     $psi.FileName = $env:ComSpec
-    $psi.EnvironmentVariables["CODEX_DESK_DSH_COMMAND"] = $resolvedDshPath
-    $psi.EnvironmentVariables["CODEX_DESK_DSH_PATCH"] = $overlayPath
+    $psi.EnvironmentVariables["AGENT_DESK_DSH_COMMAND"] = $resolvedDshPath
+    $psi.EnvironmentVariables["AGENT_DESK_DSH_PATCH"] = $overlayPath
     $cmdFlags = if ($Json) { " --json" } else { "" }
     if ($SessionId) {
-        $psi.EnvironmentVariables["CODEX_DESK_DSH_SESSION"] = Format-WinArg $SessionId
-        $cmdFlags += ' --session-id %CODEX_DESK_DSH_SESSION%'
+        $psi.EnvironmentVariables["AGENT_DESK_DSH_SESSION"] = Format-WinArg $SessionId
+        $cmdFlags += ' --session-id %AGENT_DESK_DSH_SESSION%'
     }
-    $psi.Arguments = '/d /v:off /s /c ""%CODEX_DESK_DSH_COMMAND%" --profile headless --patch "%CODEX_DESK_DSH_PATCH%"' + $cmdFlags + ' -"'
+    $psi.Arguments = '/d /v:off /s /c ""%AGENT_DESK_DSH_COMMAND%" --profile headless --patch "%AGENT_DESK_DSH_PATCH%"' + $cmdFlags + ' -"'
 } else {
     $psi.FileName = $resolvedDshPath
     $psi.Arguments = "--profile headless --patch $(Format-WinArg $overlayPath) $fixedArgs"

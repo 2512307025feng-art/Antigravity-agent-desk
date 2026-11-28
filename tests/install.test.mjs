@@ -12,13 +12,13 @@ const files = ['plugin.json', 'mcp_config.json', 'package.json', 'package-lock.j
 const directories = ['assets', 'bin', 'rules', 'scripts', 'skills', 'src', 'tests'];
 
 function tempDir(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-sol-desk-install-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'antigravity-codex-dsh-desk-install-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
 
-function runInstaller(args, script = installer) {
-  const result = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
+function runInstaller(args, script = installer, env = process.env) {
+  const result = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr || result.stdout);
   return result.stdout;
@@ -53,8 +53,9 @@ test('--dry-run 显示复制和构建计划且不创建目标目录', (t) => {
 test('全新安装完整复制白名单，不复制数据、Git 元数据或构建产物', (t) => {
   const target = path.join(tempDir(t), '安装 位置');
   const output = runInstaller(['--dir', target, '--skip-npm']);
-  assert.match(output, /v1\.2\.0/);
+  assert.match(output, /v1\.3\.0/);
   assert.match(output, /已完成全新安装/);
+  assert.match(output, /antigravity-codex-dsh-desk_desk/);
   assert.deepEqual(fs.readdirSync(target).sort(), [...files, ...directories].sort());
   for (const name of [...files, ...directories]) assertCopied(path.join(root, name), path.join(target, name));
 });
@@ -79,6 +80,34 @@ test('覆盖升级清理旧源码并按字节保留 data/', (t) => {
   assertCopied(expected, path.join(target, 'data'));
   assertCopied(path.join(root, 'src'), path.join(target, 'src'));
   assert.equal(fs.existsSync(path.join(target, 'src', 'stale.mjs')), false);
+});
+
+test('默认安装迁移同级旧版个人配置，预览和再次安装保留数据', (t) => {
+  const home = tempDir(t);
+  const plugins = path.join(home, '.gemini', 'config', 'plugins');
+  const legacyData = path.join(plugins, 'codex-sol-desk', 'data');
+  const target = path.join(plugins, 'antigravity-codex-dsh-desk');
+  const data = path.join(target, 'data');
+  fs.mkdirSync(path.join(legacyData, 'wallpapers'), { recursive: true });
+  const oldSettings = '{ "enabled": false, "dsh": { "enabled": true } }\r\n';
+  fs.writeFileSync(path.join(legacyData, 'settings.json'), oldSettings);
+  fs.writeFileSync(path.join(legacyData, 'wallpapers', 'custom.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+  const env = { ...process.env, HOME: home, USERPROFILE: home, ANTIGRAVITY_PLUGIN_DIR: '' };
+  const run = (...args) => runInstaller(['--skip-npm', ...args], installer, env);
+  assert.match(run('--dry-run'), /将迁移旧版个人配置/);
+  assert.equal(fs.existsSync(target), false);
+
+  const output = run();
+  assert.match(output, /已迁移旧版个人配置/);
+  assert.match(output, /手动移除旧目录 codex-sol-desk/);
+  assertCopied(legacyData, data);
+  assert.equal(fs.readFileSync(path.join(legacyData, 'settings.json'), 'utf8'), oldSettings);
+
+  const editedSettings = '{"enabled":true}\n';
+  fs.writeFileSync(path.join(data, 'settings.json'), editedSettings);
+  assert.doesNotMatch(run(), /已迁移旧版个人配置/);
+  assert.equal(fs.readFileSync(path.join(data, 'settings.json'), 'utf8'), editedSettings);
 });
 
 test('卸载保留个人配置，--purge-data 删除目标目录', (t) => {

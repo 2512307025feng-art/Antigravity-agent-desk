@@ -16,7 +16,7 @@ import {
   updateSettings,
 } from './backend.mjs';
 
-const APP_URI = 'ui://codex-sol-desk/app.html';
+const APP_URI = 'ui://antigravity-codex-dsh-desk/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
 
 function parseDataDirArg(argv) {
@@ -29,11 +29,11 @@ function parseDataDirArg(argv) {
       return argv[i + 1];
     }
   }
-  return process.env.CODEX_DESK_DATA_DIR || path.join(PLUGIN_ROOT, 'data');
+  return process.env.AGENT_DESK_DATA_DIR || path.join(PLUGIN_ROOT, 'data');
 }
 
 function loadAppHtml() {
-  const htmlPath = process.env.CODEX_DESK_APP_HTML || path.join(PLUGIN_ROOT, 'dist', 'app.html');
+  const htmlPath = process.env.AGENT_DESK_APP_HTML || path.join(PLUGIN_ROOT, 'dist', 'app.html');
   if (fs.existsSync(htmlPath)) {
     return fs.readFileSync(htmlPath, 'utf8');
   }
@@ -64,12 +64,12 @@ function summarizeState(state) {
 const dataDir = ensureDataDir(parseDataDirArg(process.argv.slice(2)));
 
 const server = new McpServer({
-  name: 'codex-sol-desk',
-  version: '1.1.0',
+  name: 'antigravity-codex-dsh-desk',
+  version: '1.3.0',
 });
 
 server.registerResource(
-  'codex-sol-desk-ui',
+  'antigravity-codex-dsh-desk-ui',
   APP_URI,
   {
     title: '子代理控制台 · 风绫面板',
@@ -98,7 +98,7 @@ server.registerResource(
 );
 
 server.registerTool(
-  'open_codex_desk',
+  'open_agent_desk',
   {
     title: '子代理控制台',
     description: '打开子代理控制台（风绫面板）：查看 Codex 5 小时与一周剩余额度、DeepSeek 本地余额，独立控制 Codex 与 DSH（DeepSeek / Qwen）子代理开关、渠道、模型、推理强度与自定义顶部横幅。',

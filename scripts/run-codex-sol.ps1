@@ -62,12 +62,12 @@ if (-not [string]::IsNullOrWhiteSpace($SettingsPath) -and (Test-Path -LiteralPat
         if ($null -ne $rawCfg.disableNodeRepl) { $deskDisableNodeRepl = [bool]$rawCfg.disableNodeRepl }
         if ($rawCfg.fastMode -is [bool]) { $deskFastMode = $rawCfg.fastMode }
     } catch {
-        Write-Warning "读取 Codex 控制台配置失败，使用默认参数。"
+        Write-Warning "读取子代理控制台配置失败，使用默认参数。"
     }
 }
 
 if (-not $deskEnabled) {
-    [Console]::Error.WriteLine("Codex Sol 插件已在设置面板中关闭（enabled=false）。请打开 Codex 控制台重新开启后再调用。")
+    [Console]::Error.WriteLine("Codex 子代理已在子代理控制台中关闭（enabled=false）。请重新开启后再调用。")
     exit 42
 }
 

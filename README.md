@@ -1,6 +1,6 @@
-# Antigravity Codex · DSH Desk
+# Antigravity-codex-dsh-desk
 
-仓库 [nianuo/Antigravity-codex-dsh-desk](https://github.com/nianuo/Antigravity-codex-dsh-desk)，插件 ID `codex-sol-desk`。
+子代理控制台的插件 ID 为 `antigravity-codex-dsh-desk`。[GitHub 仓库](https://github.com/nianuo/Antigravity-codex-dsh-desk)
 
 ## 安装与更新
 
@@ -12,7 +12,9 @@
 npx -y github:nianuo/Antigravity-codex-dsh-desk
 ```
 
-命令默认安装到 `~/.gemini/config/plugins/codex-sol-desk`，自动安装依赖并构建界面。更新时重复执行同一命令，原有 `data/` 里的个人设置、自定义壁纸和构图坐标会完整保留。
+命令默认安装到 `~/.gemini/config/plugins/antigravity-codex-dsh-desk`，自动安装依赖并构建界面。更新时重复执行同一命令，原有 `data/` 里的个人设置、自定义壁纸和构图坐标会完整保留。
+
+从旧版升级时，如果默认安装位置下的新目录还没有 `data/`，安装器会复制同级 `codex-sol-desk/data/` 的全部内容。`--dry-run` 可预览迁移计划。确认新控制台中的设置和壁纸后，可以手动移除旧目录 `codex-sol-desk`，避免侧边栏显示重复入口。
 
 | 参数 | 作用 |
 | --- | --- |
@@ -33,7 +35,7 @@ PowerShell 如果拦截 `npx.ps1`，可使用 `npx.cmd` 执行相同参数。
 ### 方式二：手动 Git 克隆安装
 
 ```powershell
-$checkout = Join-Path $HOME '.gemini/config/plugins/codex-sol-desk'
+$checkout = Join-Path $HOME '.gemini/config/plugins/antigravity-codex-dsh-desk'
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $checkout) | Out-Null
 git clone https://github.com/nianuo/Antigravity-codex-dsh-desk.git $checkout
 Set-Location $checkout
@@ -43,12 +45,13 @@ node scripts/build-ui.mjs
 
 在 macOS 或 Linux 上用 `npm` 替换 `npm.cmd`。
 
-安装后，在 Antigravity 中启用插件，从侧栏打开「子代理控制台」，也可以调用 `open_codex_desk`。如果 Antigravity 已开启，重启应用或在 MCP Servers 设置中刷新 `codex-sol-desk_desk`。MCP 入口定义见 [mcp_config.json](mcp_config.json)。
+安装后，在 Antigravity 中启用插件，从侧栏打开「子代理控制台」，也可以调用 `open_agent_desk`。如果 Antigravity 已开启，重启应用或在 MCP Servers 设置中刷新 `antigravity-codex-dsh-desk_desk`。MCP 入口定义见 [mcp_config.json](mcp_config.json)。
 
 ## 核心特性
 
 在面板里管理 Codex 和 DSH（DeepSeek Harness）子代理，并查看 Codex 5 小时与一周额度、DeepSeek 余额和当日用量。
 
+- **单代理自动探测**在打开控制台时检测本机 CLI。首次打开且仅安装其中一个 CLI 时，控制台会启用已安装的代理并保存开关设置，缺失的 CLI 会在对应页签显示提示。仅安装 DSH 时，控制台默认打开 DSH 页签。已有设置文件时沿用保存的开关。
 - **双代理控制**可独立启停 Codex 与 DSH，分别设置模型、权限和超时。DSH 读取桌面配置，可在 DeepSeek 官方、Qwen 等已配置渠道之间切换。
 - **三套主题**包括「风绫 / 花月 / 墨月」。风绫默认横幅是原创 SVG 插画，也可以上传自己的图片，拖动调整构图、微调缩放并保存。
 - **Codex 极速推理**为支持的模型启用 `service_tier="priority"`，适用模型的速度约为 1.5× 或 2×，具体取决于模型。面板也可将模型、推理强度和速度档位同步到 Codex 全局 `config.toml`。
@@ -70,11 +73,13 @@ node scripts/build-ui.mjs
 
 | 变量 | 用途 | 默认行为 |
 | --- | --- | --- |
-| `ANTIGRAVITY_PLUGIN_DIR` | 一键安装、升级或卸载的目标目录 | 使用 `~/.gemini/config/plugins/codex-sol-desk` |
+| `ANTIGRAVITY_PLUGIN_DIR` | 一键安装、升级或卸载的目标目录 | 使用 `~/.gemini/config/plugins/antigravity-codex-dsh-desk` |
+| `AGENT_DESK_DATA_DIR` | MCP 服务的数据目录，`--data-dir` 优先 | 使用插件内的 `data/` |
+| `AGENT_DESK_APP_HTML` | MCP 服务加载的界面文件 | 使用插件内的 `dist/app.html` |
 | `CODEX_HOME` | Codex 配置、模型缓存与会话目录 | 使用 `~/.codex` |
 | `CODEX_BIN` | Codex CLI 的完整路径。面板的实时额度 RPC 使用可直接执行的二进制。 | 启动脚本在 `PATH`、Windows 应用包及 npm 全局目录中检测 |
 | `DSH_HOME` | DSH 桌面配置、账本与凭据目录 | 使用 `~/.dsh` |
-| `DSH_CLI_PATH` | DSH CLI 的完整路径 | 启动脚本依次检查 `PATH`、Windows 卸载注册表和 DeepSeek Harness 常见安装目录 |
+| `DSH_CLI_PATH` | DSH CLI 的完整路径 | 控制台和启动脚本检查 `PATH`、Windows 卸载注册表和 DeepSeek Harness 常见安装目录 |
 
 运行脚本时，可通过 `-CodexPath` 或 `-DshPath` 指定本次调用使用的 CLI，也可通过 `-SettingsPath` 指定面板设置文件。
 
