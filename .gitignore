@@ -1,0 +1,9 @@
+node_modules/
+data/
+dist/
+.test-tmp/
+*.log
+*.bak
+.DS_Store
+Thumbs.db
+/assets/default-banner.jpg

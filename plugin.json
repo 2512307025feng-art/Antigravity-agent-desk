@@ -1,0 +1,12 @@
+{
+  "name": "codex-sol-desk",
+  "displayName": "子代理控制台",
+  "version": "1.1.0",
+  "description": "Antigravity 内置双子代理花月控制台：支持独立启停 Codex 与 DSH（DeepSeek / Qwen 千问）子代理，查看 Codex 5h/一周余额与 DeepSeek 本地余额，动态切换渠道、模型、推理强度与卡死超时阈值，并支持自定义顶部插画横幅。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开花月控制台，看看 Codex 和 DeepSeek 的余额与子代理开关",
+    "把 DSH 子代理切换到千问 qwen3.8-flash 或 deepseek-flash",
+    "把当前任务按分工委派给 Codex 或 DSH 子代理执行"
+  ]
+}
