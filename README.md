@@ -1,4 +1,5 @@
 # Antigravity-codex-dsh-desk
+![Uploading image.png…]()
 
 子代理控制台的插件 ID 为 `antigravity-codex-dsh-desk`。[GitHub 仓库](https://github.com/nianuo/Antigravity-codex-dsh-desk)
 
