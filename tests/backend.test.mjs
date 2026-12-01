@@ -12,6 +12,7 @@ import {
   PLUGIN_ROOT,
   buildDshOverlayYaml,
   detectAgentAvailability,
+  getChineseHolidaySchedule,
   getDashboardState,
   getDeepSeekPricingTier,
   pickCliCandidate,
@@ -506,6 +507,148 @@ test('DeepSeek pricing follows Beijing boundaries, weekends and 2026 public holi
   const afternoon = getDeepSeekPricingTier(Date.parse('2026-09-28T14:00:00+08:00'));
   assert.equal(afternoon.tier, 'peak');
   assert.equal(afternoon.nextChangeAt, '2026-09-28T10:00:00.000Z');
+});
+
+test('DeepSeek pricing uses the 2027 official holidays and treats make-up weekends as weekends', () => {
+  const holiday = '法定节假日全天谷价';
+  const weekend = '周末全天谷价';
+  assert.equal(getChineseHolidaySchedule(2027).source, 'official');
+  for (const [day, reason, nextDay] of [
+    ['01-01', holiday, '01-04'],
+    ['01-31', weekend, '02-01'],
+    ['02-05', holiday, '02-15'],
+    ['02-13', holiday, '02-15'],
+    ['02-14', weekend, '02-15'],
+    ['04-05', holiday, '04-06'],
+    ['05-05', holiday, '05-06'],
+    ['05-08', weekend, '05-10'],
+    ['06-09', holiday, '06-10'],
+    ['09-15', holiday, '09-16'],
+    ['09-26', weekend, '09-27'],
+    ['10-01', holiday, '10-08'],
+    ['10-07', holiday, '10-08'],
+    ['10-09', weekend, '10-11'],
+  ]) {
+    const pricing = getDeepSeekPricingTier(Date.parse(`2027-${day}T10:00:00+08:00`));
+    assert.equal(pricing.tier, 'valley', day);
+    assert.equal(pricing.reason, reason, day);
+    assert.equal(pricing.nextChangeAt, `2027-${nextDay}T01:00:00.000Z`, day);
+    assert.equal(getDeepSeekPricingTier(Date.parse(pricing.nextChangeAt)).tier, 'peak', nextDay);
+  }
+  const yearEnd = getDeepSeekPricingTier(Date.parse('2026-12-31T18:00:00+08:00'));
+  assert.equal(yearEnd.nextChangeAt, '2027-01-04T01:00:00.000Z');
+});
+
+test('DeepSeek pricing uses verified lunar festival dates for 2028–2035', () => {
+  assert.deepEqual(getChineseHolidaySchedule(2028), {
+    source: 'estimated',
+    ranges: [
+      ['2028-01-01', '2028-01-01'],
+      ['2028-01-25', '2028-02-01'],
+      ['2028-04-04', '2028-04-04'],
+      ['2028-05-01', '2028-05-05'],
+      ['2028-05-28', '2028-05-28'],
+      ['2028-10-03', '2028-10-03'],
+      ['2028-10-01', '2028-10-07'],
+    ],
+  });
+  for (const day of [
+    '2028-01-25', '2028-02-01', '2028-04-04', '2028-05-01', '2028-10-01',
+    '2029-02-13', '2029-04-04', '2030-02-02', '2030-02-03', '2030-04-05',
+    '2031-01-23', '2032-02-11', '2033-01-31', '2034-02-19', '2035-02-08',
+  ]) {
+    const pricing = getDeepSeekPricingTier(Date.parse(`${day}T10:00:00+08:00`));
+    assert.equal(pricing.tier, 'valley', day);
+    assert.equal(pricing.reason, '法定节假日全天谷价（历法推算）', day);
+  }
+  assert.equal(getDeepSeekPricingTier(Date.parse('2028-02-02T09:00:00+08:00')).tier, 'peak');
+});
+
+test('DeepSeek pricing estimates holidays with the offline calendar beyond 2035', () => {
+  assert.deepEqual(getChineseHolidaySchedule(2038), {
+    source: 'estimated',
+    ranges: [
+      ['2038-01-01', '2038-01-01'],
+      ['2038-02-03', '2038-02-10'],
+      ['2038-04-05', '2038-04-05'],
+      ['2038-05-01', '2038-05-05'],
+      ['2038-06-07', '2038-06-07'],
+      ['2038-09-13', '2038-09-13'],
+      ['2038-10-01', '2038-10-07'],
+    ],
+  });
+  for (const day of ['01-01', '02-04', '04-05', '05-01', '06-07', '09-13', '10-01']) {
+    const now = Date.parse(`2038-${day}T10:00:00+08:00`);
+    const pricing = getDeepSeekPricingTier(now);
+    assert.equal(pricing.tier, 'valley', day);
+    assert.equal(pricing.reason, '法定节假日全天谷价（历法推算）', day);
+    const nextChange = Date.parse(pricing.nextChangeAt);
+    assert.ok(nextChange > now, day);
+    assert.equal(getDeepSeekPricingTier(nextChange).tier, 'peak', day);
+  }
+  assert.ok(getChineseHolidaySchedule(2100).ranges.some(([start]) => start === '2100-04-05'));
+});
+
+test('DeepSeek pricing replaces a whole year with valid custom entries and caps searches at 60 days', () => {
+  const customHolidays = {
+    2027: ['2027-01-04', ['2027-02-02', '2027-02-01'], ['2027-1-05', '2027-01-06'], null],
+    2028: [['2028-01-01', '2028-12-31']],
+  };
+  assert.deepEqual(getChineseHolidaySchedule(2027, customHolidays), {
+    source: 'custom', ranges: [['2027-01-04', '2027-01-04']],
+  });
+  const formerHoliday = getDeepSeekPricingTier(Date.parse('2027-01-01T10:00:00+08:00'), { customHolidays });
+  assert.equal(formerHoliday.tier, 'peak');
+  const longHoliday = getDeepSeekPricingTier(Date.parse('2028-01-01T10:00:00+08:00'), { customHolidays });
+  assert.equal(longHoliday.reason, '法定节假日全天谷价');
+  assert.equal(longHoliday.nextChangeAt, null);
+});
+
+test('DSH usage and dashboard apply holidays.json and silently fall back if it is damaged', async (t) => {
+  const dshHome = freshDir('dsh-custom-holidays');
+  const dataDir = freshDir('custom-holidays');
+  const file = path.join(dataDir, 'holidays.json');
+  const customReason = '法定节假日全天谷价';
+  let now = Date.parse('2028-01-02T10:00:00+08:00');
+  t.mock.method(Date, 'now', () => now);
+  fs.writeFileSync(file, JSON.stringify({
+    2028: [['2028-01-01', '2028-01-03'], '2028-06-09', ['2028-13-3', '2028-13-4']],
+    2029: ['invalid'],
+    '02028': [['2028-01-01', '2028-12-31']],
+  }));
+  fs.writeFileSync(path.join(dshHome, '.credentials.yaml'), 'refs:\n  DEEPSEEK_API_KEY: fixture-api-key\n');
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => Response.json({ balance_infos: [
+    { currency: 'CNY', total_balance: '4', topped_up_balance: '4', granted_balance: '0' },
+  ] }));
+
+  assert.equal(readDshUsage(dshHome).pricingTier.reason, '周末全天谷价');
+  assert.equal(readDshUsage(dshHome, { dataDir }).pricingTier.reason, customReason);
+  now = Date.parse('2028-06-09T10:00:00+08:00');
+  assert.equal(readDshUsage(dshHome, { dataDir }).pricingTier.reason, customReason);
+
+  const availability = {
+    codex: { installed: false, hasLocalData: false },
+    dsh: { installed: true, hasLocalData: true },
+  };
+  const options = { dshHome, availability };
+  const local = await getDashboardState(dataDir, options);
+  assert.equal(local.dshUsage.pricingTier.reason, customReason);
+  assert.equal(fetchMock.mock.callCount(), 0);
+  const live = await getDashboardState(dataDir, { ...options, refreshDshBalance: true });
+  assert.equal(live.dshUsage.source, 'live-api');
+  assert.equal(live.dshUsage.pricingTier.reason, customReason);
+  assert.equal(fetchMock.mock.callCount(), 1);
+  const cooled = await refreshDshUsage(dshHome, { dataDir });
+  assert.match(cooled.warning, /秒后刷新/);
+  assert.equal(cooled.pricingTier.reason, customReason);
+
+  now = Date.parse('2029-01-01T10:00:00+08:00');
+  assert.equal(readDshUsage(dshHome, { dataDir }).pricingTier.reason, '法定节假日全天谷价（历法推算）');
+  fs.writeFileSync(file, '{"2028": [');
+  now = Date.parse('2028-01-25T10:00:00+08:00');
+  const fallback = readDshUsage(dshHome, { dataDir });
+  assert.equal(fallback.pricingTier.reason, '法定节假日全天谷价（历法推算）');
+  assert.equal(fallback.warning, null);
 });
 
 test('DSH refresh prefers account wallets and falls back to the API or local ledger', async (t) => {
@@ -1199,8 +1342,9 @@ test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and to
 
   try {
     await client.connect(transport, { timeout: 15_000 });
+    const expectedVersion = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'package.json'), 'utf8')).version;
     assert.equal(client.getServerVersion().name, 'antigravity-codex-dsh-desk');
-    assert.equal(client.getServerVersion().version, '1.4.0');
+    assert.equal(client.getServerVersion().version, expectedVersion);
 
     const toolsRes = await client.listTools();
     const openTool = toolsRes.tools.find((t) => t.name === 'open_agent_desk');

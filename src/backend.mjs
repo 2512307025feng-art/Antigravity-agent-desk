@@ -552,36 +552,157 @@ export function readDshCatalog(dshHome) {
 const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PEAK_WINDOWS = [[9, 12], [14, 18]];
-const HOLIDAY_RANGES = [
-  ['2026-01-01', '2026-01-03'],
-  ['2026-02-15', '2026-02-23'],
-  ['2026-04-04', '2026-04-06'],
-  ['2026-05-01', '2026-05-05'],
-  ['2026-06-19', '2026-06-21'],
-  ['2026-09-25', '2026-09-27'],
-  ['2026-10-01', '2026-10-07'],
-];
+const OFFICIAL_HOLIDAY_RANGES_BY_YEAR = {
+  2026: [
+    ['2026-01-01', '2026-01-03'],
+    ['2026-02-15', '2026-02-23'],
+    ['2026-04-04', '2026-04-06'],
+    ['2026-05-01', '2026-05-05'],
+    ['2026-06-19', '2026-06-21'],
+    ['2026-09-25', '2026-09-27'],
+    ['2026-10-01', '2026-10-07'],
+  ],
+  2027: [
+    ['2027-01-01', '2027-01-03'],
+    ['2027-02-05', '2027-02-13'],
+    ['2027-04-03', '2027-04-05'],
+    ['2027-05-01', '2027-05-05'],
+    ['2027-06-09', '2027-06-09'],
+    ['2027-09-15', '2027-09-15'],
+    ['2027-10-01', '2027-10-07'],
+  ],
+};
+const VERIFIED_LUNAR_FESTIVALS = {
+  2028: { spring: '2028-01-26', dragonBoat: '2028-05-28', midAutumn: '2028-10-03' },
+  2029: { spring: '2029-02-13', dragonBoat: '2029-06-16', midAutumn: '2029-09-22' },
+  2030: { spring: '2030-02-03', dragonBoat: '2030-06-05', midAutumn: '2030-09-12' },
+  2031: { spring: '2031-01-23', dragonBoat: '2031-06-24', midAutumn: '2031-10-01' },
+  2032: { spring: '2032-02-11', dragonBoat: '2032-06-12', midAutumn: '2032-09-19' },
+  2033: { spring: '2033-01-31', dragonBoat: '2033-06-01', midAutumn: '2033-09-08' },
+  2034: { spring: '2034-02-19', dragonBoat: '2034-06-20', midAutumn: '2034-09-27' },
+  2035: { spring: '2035-02-08', dragonBoat: '2035-06-10', midAutumn: '2035-09-16' },
+};
+const chineseCalendar = new Intl.DateTimeFormat('en-u-ca-chinese', {
+  timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric',
+});
+const estimatedLunarFestivalsByYear = new Map();
+const ISO_DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
-function valleyDayReason(date) {
-  const day = date.toISOString().slice(0, 10);
-  if (HOLIDAY_RANGES.some(([start, end]) => day >= start && day <= end)) return '法定节假日全天谷价';
+function normalizeHolidayRanges(entries) {
+  if (!Array.isArray(entries)) return [];
+  const ranges = [];
+  for (const entry of entries) {
+    const range = typeof entry === 'string' ? [entry, entry] : entry;
+    if (!Array.isArray(range) || range.length !== 2) continue;
+    const [start, end] = range;
+    if (typeof start !== 'string' || typeof end !== 'string') continue;
+    if (ISO_DAY_PATTERN.test(start) && ISO_DAY_PATTERN.test(end) && start <= end) ranges.push([start, end]);
+  }
+  return ranges;
+}
+
+function readCustomHolidayRanges(dataDir) {
+  if (!dataDir) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(dataDir, 'holidays.json'), 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return Object.fromEntries(Object.entries(parsed)
+      .filter(([year]) => /^\d{4}$/.test(year))
+      .map(([year, entries]) => [year, normalizeHolidayRanges(entries)])
+      .filter(([, ranges]) => ranges.length > 0));
+  } catch {
+    return null;
+  }
+}
+
+function formatIsoYear(year) {
+  if (year >= 0 && year <= 9999) return String(year).padStart(4, '0');
+  return `${year < 0 ? '-' : '+'}${String(Math.abs(year)).padStart(6, '0')}`;
+}
+
+function shiftIsoDay(day, offset) {
+  const millis = Date.parse(`${day}T00:00:00Z`) + offset * DAY_MS;
+  return new Date(millis).toISOString().split('T')[0];
+}
+
+function getQingmingDate(year) {
+  const y = year % 100;
+  const day = year >= 2000 && year <= 2099
+    ? Math.floor(y * 0.2422 + 4.81) - Math.floor(y / 4)
+    : 5;
+  return `${formatIsoYear(year)}-04-${String(day).padStart(2, '0')}`;
+}
+
+function findLunarFestival(year, start, end, lunarMonth, lunarDay) {
+  const startMs = Date.parse(`${year}-${start}T00:00:00Z`);
+  const endMs = Date.parse(`${year}-${end}T00:00:00Z`);
+  for (let millis = startMs; millis <= endMs; millis += DAY_MS) {
+    const date = new Date(millis);
+    const parts = chineseCalendar.formatToParts(date);
+    const month = parts.find(({ type }) => type === 'month')?.value;
+    const day = parts.find(({ type }) => type === 'day')?.value;
+    // Leap months have a "bis" suffix and do not match the regular month.
+    if (month === lunarMonth && day === lunarDay) return date.toISOString().split('T')[0];
+  }
+  return null;
+}
+
+function estimateLunarFestivals(year) {
+  if (!estimatedLunarFestivalsByYear.has(year)) {
+    estimatedLunarFestivalsByYear.set(year, {
+      spring: findLunarFestival(year, '01-15', '02-25', '1', '1'),
+      dragonBoat: findLunarFestival(year, '05-20', '06-30', '5', '5'),
+      midAutumn: findLunarFestival(year, '09-01', '10-15', '8', '15'),
+    });
+  }
+  return estimatedLunarFestivalsByYear.get(year);
+}
+
+export function getChineseHolidaySchedule(year, customHolidays) {
+  const yearNumber = Number(year);
+  const isoYear = formatIsoYear(yearNumber);
+  const customRanges = normalizeHolidayRanges(customHolidays?.[isoYear]);
+  if (customRanges.length > 0) return { ranges: customRanges, source: 'custom' };
+
+  const officialRanges = OFFICIAL_HOLIDAY_RANGES_BY_YEAR[isoYear];
+  if (officialRanges) return { ranges: officialRanges.map(([start, end]) => [start, end]), source: 'official' };
+
+  const { spring, dragonBoat, midAutumn } = VERIFIED_LUNAR_FESTIVALS[isoYear] ?? estimateLunarFestivals(isoYear);
+  const qingming = getQingmingDate(yearNumber);
+  const ranges = [[`${isoYear}-01-01`, `${isoYear}-01-01`]];
+  if (spring) ranges.push([shiftIsoDay(spring, -1), shiftIsoDay(spring, 6)]);
+  ranges.push([qingming, qingming], [`${isoYear}-05-01`, `${isoYear}-05-05`]);
+  if (dragonBoat) ranges.push([dragonBoat, dragonBoat]);
+  if (midAutumn) ranges.push([midAutumn, midAutumn]);
+  ranges.push([`${isoYear}-10-01`, `${isoYear}-10-07`]);
+  return { ranges, source: 'estimated' };
+}
+
+function valleyDayReason(date, customHolidays) {
+  const day = date.toISOString().split('T')[0];
+  const { ranges, source } = getChineseHolidaySchedule(date.getUTCFullYear(), customHolidays);
+  if (ranges.some(([start, end]) => day >= start && day <= end)) {
+    return source === 'estimated' ? '法定节假日全天谷价（历法推算）' : '法定节假日全天谷价';
+  }
   return [0, 6].includes(date.getUTCDay()) ? '周末全天谷价' : null;
 }
 
-export function getDeepSeekPricingTier(nowMs = Date.now()) {
+export function getDeepSeekPricingTier(nowMs = Date.now(), { customHolidays } = {}) {
   // Shift to Beijing wall-clock time, then use UTC getters to avoid the host time zone.
   const beijingTime = new Date(nowMs + BEIJING_OFFSET_MS);
   const hour = beijingTime.getUTCHours();
   let dayStart = Math.floor(beijingTime.getTime() / DAY_MS) * DAY_MS;
-  const dayReason = Number.isFinite(dayStart) ? valleyDayReason(beijingTime) : null;
+  const dayReason = Number.isFinite(dayStart) ? valleyDayReason(beijingTime, customHolidays) : null;
   const window = dayReason ? undefined : PEAK_WINDOWS.find(([start, end]) => hour >= start && hour < end);
   const isPeak = Boolean(window);
   let nextHour = window?.[1] ?? (dayReason ? undefined : PEAK_WINDOWS.find(([start]) => start > hour)?.[0]);
-  while (nextHour === undefined && Number.isFinite(dayStart)) {
+  let daysAhead = 0;
+  while (nextHour === undefined && Number.isFinite(dayStart) && daysAhead < 60) {
     dayStart += DAY_MS;
+    daysAhead += 1;
     const nextDay = new Date(dayStart);
     if (!Number.isFinite(nextDay.getTime())) break;
-    if (!valleyDayReason(nextDay)) nextHour = PEAK_WINDOWS[0][0];
+    if (!valleyDayReason(nextDay, customHolidays)) nextHour = PEAK_WINDOWS[0][0];
   }
   const nextChange = new Date(dayStart + nextHour * 60 * 60 * 1000 - BEIJING_OFFSET_MS);
   return {
@@ -596,7 +717,7 @@ export function getDeepSeekPricingTier(nowMs = Date.now()) {
   };
 }
 
-export function readDshUsage(dshHome) {
+export function readDshUsage(dshHome, { dataDir } = {}) {
   const ledger = readDshLedger(resolveDshHome(dshHome));
   const accounting = ledger?.accounting;
   const currency = accounting?.books?.[accounting.active]?.currency;
@@ -609,7 +730,7 @@ export function readDshUsage(dshHome) {
     todayUsage,
     date: typeof ledger?.date === 'string' && ledger.date.trim() ? ledger.date.trim() : null,
     recentModels: [...new Set(dshModelEvents(ledger).slice(-10).reverse().map(({ model }) => model).filter(Boolean))],
-    pricingTier: getDeepSeekPricingTier(),
+    pricingTier: getDeepSeekPricingTier(Date.now(), { customHolidays: readCustomHolidayRanges(dataDir) }),
     source: 'local-ledger',
     warning: null,
   };
@@ -688,16 +809,16 @@ async function readDshApiBalance(apiKey) {
   return { balance, rechargeBalance, bonusBalance, currency, source: 'live-api' };
 }
 
-export async function refreshDshUsage(dshHome) {
+export async function refreshDshUsage(dshHome, { dataDir } = {}) {
   const home = resolveDshHome(dshHome);
   const previous = dshRefreshByHome.get(home);
   if (previous?.inFlight) {
-    return { ...readDshUsage(home), warning: '余额正在刷新，暂显示本地账本。' };
+    return { ...readDshUsage(home, { dataDir }), warning: '余额正在刷新，暂显示本地账本。' };
   }
   const now = Date.now();
   if (previous?.retryAt > now) {
     const seconds = Math.ceil((previous.retryAt - now) / 1000);
-    return { ...readDshUsage(home), warning: `请在 ${seconds} 秒后刷新，暂显示本地账本。` };
+    return { ...readDshUsage(home, { dataDir }), warning: `请在 ${seconds} 秒后刷新，暂显示本地账本。` };
   }
 
   dshRefreshByHome.set(home, { inFlight: true });
@@ -707,7 +828,7 @@ export async function refreshDshUsage(dshHome) {
     if (credentials.token) live = await readDshAccountBalance(credentials).catch(() => null);
     if (!live && credentials.apiKey) live = await readDshApiBalance(credentials.apiKey).catch(() => null);
 
-    const local = readDshUsage(home);
+    const local = readDshUsage(home, { dataDir });
     if (live) {
       return { ...local, ...live, ledgerCurrency: local.currency, available: true, updatedAt: new Date().toISOString() };
     }
@@ -1668,7 +1789,7 @@ export async function getDashboardState(dataDir, {
   };
   const [quota, liveDshUsage] = await Promise.all([
     readCodexQuota(resolvedCodexHome, { refreshLive: refreshQuota }),
-    refreshDshBalance ? refreshDshUsage(dshHome) : null,
+    refreshDshBalance ? refreshDshUsage(dshHome, { dataDir: resolvedDataDir }) : null,
   ]);
   const bannerDataUrl = readBannerDataUrl(resolvedDataDir);
 
@@ -1676,7 +1797,7 @@ export async function getDashboardState(dataDir, {
     settings,
     availability: resolvedAvailability,
     dshCatalog: readDshCatalog(dshHome),
-    dshUsage: liveDshUsage ?? readDshUsage(dshHome),
+    dshUsage: liveDshUsage ?? readDshUsage(dshHome, { dataDir: resolvedDataDir }),
     globalConfig,
     models,
     quota,
