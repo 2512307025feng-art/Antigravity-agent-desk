@@ -11,18 +11,18 @@ const EFFORT_LABELS = {
   ultra: { zh: '终极', desc: '最高深度推理并启用自动任务拆解委派。' },
 };
 
-const DSH_OFFICIAL_EFFORTS = ['off', 'low', 'high', 'max'];
-const DSH_EFFORT_LABELS = {
-  off: { zh: '关闭', desc: '关闭深度思考，直接输出结果，响应最快' },
-  minimal: { zh: '极简', desc: '极轻量推理，适合简单改写与速查' },
-  low: { zh: '轻度', desc: '轻量推理，兼顾速度与基础分析' },
-  medium: { zh: '均衡', desc: '速度与思考深度均衡，适合日常任务' },
-  high: { zh: '深度', desc: 'DeepSeek 官方默认推理强度，适合复杂工程与分析' },
-  xhigh: { zh: '超深', desc: '更高推理深度，适合复杂多步问题' },
-  max: { zh: '极致', desc: '最高推理强度，适合疑难调试与复杂推理' },
+const DSH_STANDARD_EFFORTS = ['off', 'low', 'high', 'max'];
+const DSH_EFFORT_DETAILS = {
+  off: ['不思考', '默认 · 纯执行', '关闭思考链，直接执行任务。适用于 DeepSeek 官方渠道与 Qwen 等第三方渠道。'],
+  minimal: ['极简', '模型自定义', '采用模型配置的极简思考档位。'],
+  low: ['轻思考', '替补推荐', '轻度思考。适合 Codex 额度不足时，由 DSH 接手已拆解的中等任务，兼顾速度和思考耗时。'],
+  medium: ['均衡', '模型自定义', '采用模型配置的中等思考档位。'],
+  high: ['深度', '慎防过思', '开启深度思考，适合需要较多推理的任务，思考耗时可能增加。'],
+  xhigh: ['超深', '模型自定义', '采用模型配置的超深思考档位。'],
+  max: ['极限', '极深推理', '使用最高思考档位，单轮思考更容易触发超时熔断。'],
 };
 
-const app = new App({ name: 'antigravity-codex-dsh-desk', version: '1.3.0' }, {});
+const app = new App({ name: 'antigravity-codex-dsh-desk', version: '1.4.0' }, {});
 let state = null;
 let busy = false;
 let toastTimer = null;
@@ -342,7 +342,8 @@ const dshModeButtons = document.querySelectorAll('[data-dsh-mode]');
 const dshEffortBar = $('dshEffortBar');
 const dshControls = [
   $('dshToggle'), $('dshProviderSelect'), $('dshModelSelect'),
-  $('dshTimeoutSelect'), $('dshMaxTotalTimeoutSelect'), $('btnRefreshDsh'), ...dshModeButtons,
+  $('dshTimeoutSelect'), $('dshMaxTotalTimeoutSelect'), $('dshMaxThinkingSelect'),
+  $('btnRefreshDsh'), ...dshModeButtons,
 ];
 
 function selectAgentTab(selectedTab) {
@@ -370,51 +371,37 @@ function renderDshModels(models, selected) {
 }
 
 function dshEffortOptions(providerObj, modelId) {
-  const modelObj = providerObj?.models?.find(({ id }) => id === modelId);
-  const isOfficial = providerObj?.id === 'deepseek-official' || providerObj?.id === 'deepseek-account';
-  if (modelObj?.reasoningSupported && modelObj.efforts?.length) {
-    return { isOfficial, efforts: modelObj.efforts, defaultEffort: modelObj.defaultEffort || modelObj.efforts[0] };
-  }
-  return isOfficial
-    ? { isOfficial, efforts: DSH_OFFICIAL_EFFORTS, defaultEffort: 'high' }
-    : { isOfficial, efforts: [], defaultEffort: null };
+  return providerObj?.models?.find(({ id }) => id === modelId)?.efforts ?? DSH_STANDARD_EFFORTS;
 }
 
 function renderDshEffort(providerObj, modelId, currentEffort) {
-  const { isOfficial, efforts, defaultEffort } = dshEffortOptions(providerObj, modelId);
-  const supported = efforts.length > 0;
-  const effectiveEffort = efforts.includes(currentEffort) ? currentEffort : defaultEffort;
-  $('dshEffortField').classList.toggle('is-disabled', !supported);
-  dshEffortBar.classList.toggle('is-disabled', !supported);
-  $('dshEffortHint').textContent = supported
-    ? (isOfficial ? '官方默认：high' : `已声明 ${efforts.length} 档`)
-    : '当前第三方模型不支持';
-  $('dshEffortDesc').textContent = supported
-    ? DSH_EFFORT_LABELS[effectiveEffort].desc
-    : '第三方渠道仅在 cordis.patch.yml 中显式声明 reasoningEfforts 时可用；当前模型未声明，选项已自动置灰。';
+  const efforts = dshEffortOptions(providerObj, modelId);
+  const official = providerObj?.id === 'deepseek-official' || providerObj?.id === 'deepseek-account';
+  const selectedEffort = official && !efforts.includes(currentEffort) ? 'off' : currentEffort;
+  const description = DSH_EFFORT_DETAILS[selectedEffort] ?? DSH_EFFORT_DETAILS.off;
+  $('dshEffortDesc').textContent = efforts.length ? description[2] : '当前模型不支持思考。';
 
-  dshEffortBar.replaceChildren(...(supported ? efforts : DSH_OFFICIAL_EFFORTS).map((key) => {
+  dshEffortBar.replaceChildren(...efforts.map((key) => {
     const button = document.createElement('button');
-    const active = key === effectiveEffort;
+    const active = key === selectedEffort;
     button.type = 'button';
     button.className = `effort-pill${active ? ' active' : ''}`;
     button.setAttribute('aria-pressed', String(active));
-    button.disabled = busy || !supported;
-    const label = document.createElement('span');
-    label.textContent = DSH_EFFORT_LABELS[key].zh;
-    button.append(key, label);
-    if (supported) {
-      button.addEventListener('click', () =>
-        updateSettings({ dsh: { reasoningEffort: key } }, `DeepSeek Harness 推理强度已设为 ${key}`));
-    }
+    button.disabled = busy;
+    const [name, detail] = DSH_EFFORT_DETAILS[key];
+    const subtitle = document.createElement('span');
+    subtitle.textContent = detail;
+    button.append(name, subtitle);
+    button.addEventListener('click', () =>
+      updateSettings({ dsh: { reasoningEffort: key } }, `DSH 推理强度已设为 ${name}`));
     return button;
   }));
 }
 
 function dshEffortPatch(providerObj, modelId) {
-  const { efforts, defaultEffort } = dshEffortOptions(providerObj, modelId);
-  return efforts.length && !efforts.includes(state.settings.dsh.reasoningEffort)
-    ? { reasoningEffort: defaultEffort }
+  const efforts = dshEffortOptions(providerObj, modelId);
+  return !efforts.includes(state.settings.dsh.reasoningEffort)
+    ? { reasoningEffort: 'off' }
     : {};
 }
 
@@ -544,6 +531,7 @@ function renderDsh() {
 
   renderTimeout($('dshTimeoutSelect'), dsh.timeoutSec);
   renderTimeout($('dshMaxTotalTimeoutSelect'), dsh.maxTotalTimeoutSec ?? 1800);
+  renderTimeout($('dshMaxThinkingSelect'), dsh.maxThinkingSec ?? 60);
   for (const button of dshModeButtons) {
     const active = button.dataset.dshMode === dsh.mode;
     button.classList.toggle('active', active);
@@ -677,8 +665,7 @@ async function callTool(name, args = {}) {
 function setBusy(nextBusy) {
   busy = nextBusy;
   for (const control of dshControls) control.disabled = busy || !state?.settings?.dsh;
-  const effortDisabled = busy || dshEffortBar.classList.contains('is-disabled');
-  for (const button of dshEffortBar.querySelectorAll('button')) button.disabled = effortDisabled;
+  for (const button of dshEffortBar.querySelectorAll('button')) button.disabled = busy;
   $('btnReloadLocal').disabled = busy;
   $('fastSpeedToggle').disabled = busy || !state;
   $('modelSelect').disabled = busy || !state;
@@ -850,6 +837,13 @@ $('dshTimeoutSelect').addEventListener('change', ({ target }) => {
 $('dshMaxTotalTimeoutSelect').addEventListener('change', ({ target }) => {
   const maxTotalTimeoutSec = Number(target.value);
   updateSettings({ dsh: { maxTotalTimeoutSec } }, 'DSH 总时长兜底已保存');
+});
+
+$('dshMaxThinkingSelect').addEventListener('change', ({ target }) => {
+  const maxThinkingSec = Number(target.value);
+  updateSettings({ dsh: { maxThinkingSec } }, maxThinkingSec === 0
+    ? 'DSH 思考超时熔断已关闭'
+    : `DSH 思考超时熔断已设为 ${maxThinkingSec} 秒`);
 });
 
 for (const button of dshModeButtons) {

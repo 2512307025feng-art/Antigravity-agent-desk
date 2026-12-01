@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+const pkgVersion = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
 const installer = path.join(root, 'bin', 'install.mjs');
 const files = ['plugin.json', 'mcp_config.json', 'package.json', 'package-lock.json', 'README.md', 'LICENSE'];
 const directories = ['assets', 'bin', 'rules', 'scripts', 'skills', 'src', 'tests'];
@@ -53,7 +54,7 @@ test('--dry-run 显示复制和构建计划且不创建目标目录', (t) => {
 test('全新安装完整复制白名单，不复制数据、Git 元数据或构建产物', (t) => {
   const target = path.join(tempDir(t), '安装 位置');
   const output = runInstaller(['--dir', target, '--skip-npm']);
-  assert.match(output, /v1\.3\.0/);
+  assert.ok(output.includes(`v${pkgVersion}`), output);
   assert.match(output, /已完成全新安装/);
   assert.match(output, /antigravity-codex-dsh-desk_desk/);
   assert.deepEqual(fs.readdirSync(target).sort(), [...files, ...directories].sort());

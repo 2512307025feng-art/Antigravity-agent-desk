@@ -10,9 +10,11 @@ import {
   DEFAULT_BANNER_POSITION,
   DEFAULT_SETTINGS,
   PLUGIN_ROOT,
+  buildDshOverlayYaml,
   detectAgentAvailability,
   getDashboardState,
   getDeepSeekPricingTier,
+  pickCliCandidate,
   readBannerDataUrl,
   readBannerPosition,
   readCodexQuota,
@@ -22,6 +24,8 @@ import {
   readModelsCatalog,
   readSettings,
   refreshDshUsage,
+  resolveCliCandidate,
+  resolveCodexAppServerSpawn,
   resolveCodexHome,
   saveBannerDataUrl,
   saveBannerPosition,
@@ -132,7 +136,8 @@ test.after(() => {
 
 test('settings CRUD and validation', () => {
   const dir = freshDir('settings');
-  assert.equal(DEFAULT_SETTINGS.dsh.reasoningEffort, 'high');
+  assert.equal(DEFAULT_SETTINGS.dsh.reasoningEffort, 'off');
+  assert.equal(DEFAULT_SETTINGS.dsh.maxThinkingSec, 60);
   const initial = readSettings(dir);
   assert.equal(initial.enabled, true);
   assert.equal(initial.model, 'gpt-6.2-sol');
@@ -144,10 +149,11 @@ test('settings CRUD and validation', () => {
     enabled: true,
     provider: 'deepseek-official',
     model: 'deepseek-flash',
-    reasoningEffort: 'high',
+    reasoningEffort: 'off',
     mode: 'workspace-write',
     timeoutSec: 240,
     maxTotalTimeoutSec: 1800,
+    maxThinkingSec: 60,
   });
 
   const legacyDir = freshDir('legacy-settings');
@@ -162,7 +168,7 @@ test('settings CRUD and validation', () => {
     fastMode: 'true',
     timeoutSec: 600,
     maxTotalTimeoutSec: 120,
-    dsh: { timeoutSec: 300, maxTotalTimeoutSec: 60, reasoningEffort: 'unknown' },
+    dsh: { timeoutSec: 300, maxTotalTimeoutSec: 60, maxThinkingSec: 14, reasoningEffort: 'unknown' },
   }));
   assert.deepEqual(readSettings(legacyDir), {
     ...initial,
@@ -230,6 +236,174 @@ test('settings CRUD and validation', () => {
   assert.deepEqual(updateSettings(dir, { maxTotalTimeoutSec: 60, dsh: { maxTotalTimeoutSec: 60 } }), raisedIdle);
   assert.deepEqual(readSettings(dir), raisedIdle);
   assert.equal(updateSettings(dir, { fastMode: false }).fastMode, false);
+  for (const maxThinkingSec of [0, 15, 45, 600]) {
+    assert.equal(updateSettings(dir, { dsh: { maxThinkingSec } }).dsh.maxThinkingSec, maxThinkingSec);
+    assert.equal(readSettings(dir).dsh.maxThinkingSec, maxThinkingSec);
+  }
+  for (const maxThinkingSec of [-1, 1, 14, 30.5, 601, '60', false, null]) {
+    assert.throws(() => updateSettings(dir, { dsh: { maxThinkingSec } }), /dsh\.maxThinkingSec/);
+  }
+  assert.equal(readSettings(dir).dsh.maxThinkingSec, 600);
+});
+
+const DSH_OVERLAY_CHANNELS = [
+  '- id: llm-pi-ai',
+  '  config:',
+  '    providers:',
+  '      qwen:',
+  '        baseURL: https://dashscope.example/v1',
+  '        apiKey: ${env.QWEN_API_KEY}',
+  '        models:',
+  '          - id: qwen3.8-flash',
+  '            name: Qwen Flash',
+  "          - id: 'deepseek-v4.1-flash-1017' # Keep the original ID and comment",
+  '            reasoningEfforts:',
+  '              high: high',
+  '            compat:',
+  '              maxTokensField: max_tokens',
+  '      cloudflare-workers-ai:',
+  '        models:',
+  '          - id: "@cf/zai-org/glm-5.3-flash"',
+  '            reasoningEfforts: { high: high } # Preserve inline map',
+  '            compat: { supportsDeveloperRole: false, maxTokensField: max_tokens }',
+  '          - id: qwen3.8-flash',
+  '            reasoningEfforts: false # No thinking support',
+  '          - id: deepseek-v4.1-flash-1017',
+  '          - id: generic-model',
+  '            reasoningEfforts: { off: null, }',
+  '      ali-gateway:',
+  '        baseURL: https://dashscope.example/v1',
+  '        models:',
+  '          - id: deepseek-alias',
+  '',
+].join('\n');
+
+test('buildDshOverlayYaml configures both DeepSeek official plugins for the chosen effort', () => {
+  for (const [provider, reasoningEffort, effort] of [
+    ['deepseek-official', 'off', 'off'],
+    ['deepseek-official', 'low', 'low'],
+    ['deepseek-official', 'high', 'high'],
+    ['deepseek-account', 'max', 'max'],
+    ['deepseek-account', 'medium', 'off'],
+    ['deepseek-account', '', 'off'],
+    ['deepseek-account', 'invalid', 'off'],
+  ]) {
+    const overlay = buildDshOverlayYaml({ llmYaml: DSH_OVERLAY_CHANNELS, provider, model: 'deepseek-flash', reasoningEffort });
+    const thinking = effort === 'off' ? 'disabled' : 'enabled';
+    assert.equal(overlay, DSH_OVERLAY_CHANNELS + [
+      '- id: llm-deepseek',
+      '  name: "@deepseek-ai/dsh-llm-deepseek-api-key"',
+      '  config:',
+      `    thinking: ${thinking}`,
+      `    reasoningEffort: ${effort}`,
+      '- id: llm-deepseek-account',
+      '  name: "@deepseek-ai/dsh-llm-deepseek-account"',
+      '  config:',
+      `    thinking: ${thinking}`,
+      `    reasoningEffort: ${effort}`,
+      '- id: agent-default-model',
+      '  name: "@deepseek-ai/dsh-agent-default-model"',
+      '  config:',
+      `    provider: "${provider}"`,
+      '    model: "deepseek-flash"',
+      `    reasoningEffort: "${effort}"`,
+      '',
+    ].join('\n'));
+  }
+});
+
+test('buildDshOverlayYaml patches only the selected Qwen model and preserves CRLF', () => {
+  for (const [model, updatedChannels] of [
+    ['qwen3.8-flash', DSH_OVERLAY_CHANNELS.replace('            name: Qwen Flash\n', [
+      '            reasoningEfforts:',
+      '              off: null',
+      '              low: low',
+      '            compat:',
+      '              supportsDeveloperRole: false',
+      '              thinkingFormat: qwen',
+      '            name: Qwen Flash',
+      '',
+    ].join('\n'))],
+    ['deepseek-v4.1-flash-1017', DSH_OVERLAY_CHANNELS
+      .replace('              high: high\n', '              off: null\n              low: low\n              high: high\n')
+      .replace('              maxTokensField: max_tokens\n', [
+        '              supportsDeveloperRole: false',
+        '              thinkingFormat: qwen',
+        '              maxTokensField: max_tokens',
+        '',
+      ].join('\n'))],
+  ]) {
+    const llmYaml = DSH_OVERLAY_CHANNELS.replaceAll('\n', '\r\n');
+    const overlay = buildDshOverlayYaml({ llmYaml, provider: 'qwen', model, reasoningEffort: 'off' });
+    const [channels, agent] = overlay.split('- id: agent-default-model\r\n');
+    assert.equal(channels, updatedChannels.replaceAll('\n', '\r\n'), model);
+    assert.ok(agent.includes(`    provider: "qwen"\r\n    model: "${model}"\r\n    reasoningEffort: "off"\r\n`));
+    assert.doesNotMatch(overlay, /(?<!\r)\n/);
+  }
+});
+
+test('buildDshOverlayYaml uses gateway and model formats and extends existing inline maps', () => {
+  const provider = 'cloudflare-workers-ai';
+  const glm = buildDshOverlayYaml({ llmYaml: DSH_OVERLAY_CHANNELS, provider, model: '@cf/zai-org/glm-5.3-flash' });
+  assert.ok(glm.startsWith(DSH_OVERLAY_CHANNELS
+    .replace('{ high: high } # Preserve inline map', '{ high: high, off: null, low: low } # Preserve inline map')
+    .replace('{ supportsDeveloperRole: false, maxTokensField: max_tokens }',
+      '{ supportsDeveloperRole: false, maxTokensField: max_tokens, thinkingFormat: zai }')));
+  assert.match(glm, /    model: "@cf\/zai-org\/glm-5\.3-flash"\n    reasoningEffort: "off"\n$/);
+  for (const [targetProvider, model, format] of [
+    [provider, 'deepseek-v4.1-flash-1017', 'deepseek'],
+    [provider, 'generic-model', 'qwen-chat-template'],
+    ['ali-gateway', 'deepseek-alias', 'qwen'],
+  ]) {
+    const overlay = buildDshOverlayYaml({ llmYaml: DSH_OVERLAY_CHANNELS, provider: targetProvider, model });
+    assert.match(overlay, new RegExp(`supportsDeveloperRole: false\n +thinkingFormat: ${format}\n`));
+    assert.match(overlay, /    reasoningEffort: "off"\n$/);
+    if (model === 'generic-model') assert.ok(overlay.includes('reasoningEfforts: { off: null, low: low }'));
+  }
+});
+
+test('buildDshOverlayYaml preserves channels for non-thinking or missing models', () => {
+  const provider = 'cloudflare-workers-ai';
+  const overlay = buildDshOverlayYaml({ llmYaml: DSH_OVERLAY_CHANNELS, provider, model: 'qwen3.8-flash', reasoningEffort: 'high' });
+  const [channels, agent] = overlay.split('- id: agent-default-model\n');
+  assert.equal(channels, DSH_OVERLAY_CHANNELS);
+  assert.match(agent, /    model: "qwen3\.8-flash"\n$/);
+  assert.doesNotMatch(agent, /reasoningEffort/);
+
+  const missing = buildDshOverlayYaml({ llmYaml: DSH_OVERLAY_CHANNELS, provider, model: 'missing' });
+  assert.ok(missing.startsWith(DSH_OVERLAY_CHANNELS + '- id: agent-default-model\n'));
+});
+
+test('buildDshOverlayYaml applies active Qwen and GLM effort mappings', () => {
+  const llmYaml = DSH_OVERLAY_CHANNELS
+    .replace('            name: Qwen Flash\n', [
+      '            name: Qwen Flash',
+      '            reasoningEfforts:',
+      '              low: light',
+      '              off: disabled',
+      '            compat:',
+      '              supportsDeveloperRole: true',
+      '              thinkingFormat: qwen-chat-template',
+      '',
+    ].join('\n'))
+    .replace('{ high: high } # Preserve inline map', '{ high: extended, off: disabled } # Preserve inline map');
+  for (const effort of ['low', 'high', 'max', 'medium']) {
+    const qwen = buildDshOverlayYaml({ llmYaml, provider: 'qwen', model: 'qwen3.8-flash', reasoningEffort: effort });
+    const [qwenChannels, qwenAgent] = qwen.split('- id: agent-default-model\n');
+    assert.equal(qwenChannels, llmYaml.replace('              low: light\n              off: disabled\n',
+      (effort === 'low' ? '' : `              ${effort}: ${effort}\n`) + '              low: light\n              off: null\n'));
+    assert.ok(qwenAgent.endsWith(`    provider: "qwen"\n    model: "qwen3.8-flash"\n    reasoningEffort: "${effort}"\n`));
+
+    const provider = 'cloudflare-workers-ai';
+    const model = '@cf/zai-org/glm-5.3-flash';
+    const glm = buildDshOverlayYaml({ llmYaml, provider, model, reasoningEffort: effort });
+    const [glmChannels, glmAgent] = glm.split('- id: agent-default-model\n');
+    const newMapping = effort === 'high' ? '' : `, ${effort}: ${effort}`;
+    assert.equal(glmChannels, llmYaml
+      .replace('{ high: extended, off: disabled }', `{ high: extended, off: null${newMapping} }`)
+      .replace('maxTokensField: max_tokens }', 'maxTokensField: max_tokens, thinkingFormat: zai }'));
+    assert.ok(glmAgent.endsWith(`    provider: "${provider}"\n    model: "${model}"\n    reasoningEffort: "${effort}"\n`));
+  }
 });
 
 test('readDshCatalog reads local provider reasoning capabilities and the desktop default', () => {
@@ -250,17 +424,18 @@ test('readDshCatalog reads local provider reasoning capabilities and the desktop
   const qwen = catalog.providers.find(({ id }) => id === 'qwen');
   assert.equal(qwen?.displayName, 'Qwen Fixture');
   const getModel = (modelId) => qwen.models.find(({ id }) => id === modelId);
-  assert.deepEqual(getModel('qwen3.8-flash'), { id: 'qwen3.8-flash', name: 'Qwen Flash Fixture', ...unsupportedEffort });
+  assert.deepEqual(getModel('qwen3.8-flash'), { id: 'qwen3.8-flash', name: 'Qwen Flash Fixture', ...officialEffort });
   assert.deepEqual(getModel('qwen-reasoning'), {
     id: 'qwen-reasoning', name: 'qwen-reasoning',
     reasoningSupported: true, efforts: ['off', 'minimal', 'high', 'max'], defaultEffort: 'high',
   });
   assert.deepEqual(getModel('qwen-flow'), {
     id: 'qwen-flow', name: 'qwen-flow',
-    reasoningSupported: true, efforts: ['medium', 'xhigh'], defaultEffort: 'medium',
+    reasoningSupported: true, efforts: ['off', 'medium', 'xhigh'], defaultEffort: 'medium',
   });
-  for (const id of ['qwen-false', 'qwen-empty', 'qwen-sequence', 'qwen-scalar']) {
-    assert.deepEqual(getModel(id), { id, name: id, ...unsupportedEffort });
+  assert.deepEqual(getModel('qwen-false'), { id: 'qwen-false', name: 'qwen-false', ...unsupportedEffort });
+  for (const id of ['qwen-empty', 'qwen-sequence', 'qwen-scalar']) {
+    assert.deepEqual(getModel(id), { id, name: id, ...officialEffort });
   }
 
   const ledgerHome = freshDir('dsh-ledger');
@@ -275,8 +450,8 @@ test('readDshCatalog reads local provider reasoning capabilities and the desktop
   for (const [provider, id, effort] of [
     ['deepseek-account', 'account-ledger-model', officialEffort],
     ['deepseek-official', 'official-ledger-model', officialEffort],
-    ['compatible', 'compatible-ledger-model', unsupportedEffort],
-    ['qwen', 'qwen-ledger-model', unsupportedEffort],
+    ['compatible', 'compatible-ledger-model', officialEffort],
+    ['qwen', 'qwen-ledger-model', officialEffort],
   ]) {
     const models = ledgerCatalog.providers.find((entry) => entry.id === provider)?.models;
     assert.deepEqual(models?.find((entry) => entry.id === id), { id, name: id, ...effort });
@@ -466,6 +641,184 @@ test('readCodexQuota reads local session 5h & weekly rate limits passively', asy
   assert.equal(quota.weekly.windowMinutes, 10080);
 });
 
+test('Windows CLI discovery skips POSIX and PowerShell shims and ranks runnable suffixes', () => {
+  const npmDir = freshDir('npm');
+  const shim = path.join(npmDir, 'codex');
+  const ps1 = shim + '.ps1';
+  const cmd = shim + '.cmd';
+  const bat = shim + '.bat';
+  const com = shim + '.com';
+  const exe = shim + '.EXE';
+  const earlierCmd = path.join(freshDir('earlier-path'), 'codex.cmd');
+  const directory = path.join(npmDir, 'directory.exe');
+
+  fs.writeFileSync(shim, '#!/bin/sh\n');
+  for (const file of [ps1, cmd, bat, com, exe, earlierCmd]) fs.writeFileSync(file, '');
+  fs.mkdirSync(directory);
+
+  assert.equal(pickCliCandidate(['', shim, ps1, directory], 'win32'), null);
+  assert.equal(pickCliCandidate([shim, ps1, bat, cmd], 'win32'), cmd);
+  assert.equal(pickCliCandidate([bat, earlierCmd, cmd], 'win32'), earlierCmd);
+  assert.equal(pickCliCandidate([cmd, bat, com], 'win32'), com);
+  assert.equal(pickCliCandidate([cmd, com, exe], 'win32'), exe);
+  assert.equal(pickCliCandidate(['', shim, cmd], 'linux'), shim);
+});
+
+test('Windows CLI overrides resolve extensionless and PowerShell paths to runnable siblings', () => {
+  const shim = path.join(freshDir('codex-override'), 'codex');
+  const ps1 = shim + '.ps1';
+  const cmd = shim + '.cmd';
+  const exe = shim + '.exe';
+
+  fs.writeFileSync(shim, '#!/bin/sh\n');
+  fs.writeFileSync(ps1, '');
+  assert.equal(resolveCliCandidate(shim, 'win32'), null);
+  assert.equal(resolveCliCandidate(shim, 'linux'), shim);
+  fs.writeFileSync(cmd, '');
+  assert.equal(resolveCliCandidate(shim, 'win32'), cmd);
+  assert.equal(resolveCliCandidate(ps1, 'win32'), cmd);
+  assert.equal(resolveCliCandidate(exe, 'win32'), null);
+  fs.writeFileSync(exe, '');
+  assert.equal(resolveCliCandidate(shim, 'win32'), exe);
+  assert.equal(resolveCliCandidate(ps1, 'win32'), exe);
+  assert.equal(resolveCliCandidate(cmd, 'win32'), cmd);
+});
+
+test('Codex app-server launches native Windows and non-Windows binaries directly', () => {
+  const dir = freshDir('codex-direct');
+  const env = { CODEX_HOME: dir };
+  for (const [platform, exe] of [['win32', 'codex.exe'], ['linux', 'codex.cmd']]) {
+    const command = path.join(dir, exe);
+    const launch = resolveCodexAppServerSpawn(command, env, { platform });
+    assert.deepEqual(launch, {
+      command,
+      args: ['app-server'],
+      env,
+      windowsVerbatimArguments: false,
+      mode: 'direct',
+    });
+    assert.notEqual(launch.env, env);
+  }
+});
+
+test('Codex app-server launches the official npm entry point with Node', () => {
+  const dir = freshDir('codex-npm-shim');
+  const exe = path.join(dir, 'codex.cmd');
+  const codexJs = path.join(dir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+  const env = { CODEX_HOME: dir };
+  fs.mkdirSync(path.dirname(codexJs), { recursive: true });
+  fs.writeFileSync(codexJs, '');
+
+  assert.deepEqual(resolveCodexAppServerSpawn(exe, env, { platform: 'win32' }), {
+    command: process.execPath,
+    args: [codexJs, 'app-server'],
+    env,
+    windowsVerbatimArguments: false,
+    mode: 'node-script',
+  });
+});
+
+test('Codex app-server wraps standalone Windows shims with fixed cmd.exe arguments', () => {
+  const dir = freshDir('codex shim & (standalone)');
+  const exe = path.join(dir, 'codex.cmd');
+  const bat = path.join(dir, 'codex.BAT');
+  const env = { CODEX_HOME: dir };
+  const options = { platform: 'win32' };
+
+  assert.deepEqual(resolveCodexAppServerSpawn(exe, env, options), {
+    command: 'cmd.exe',
+    args: ['/d', '/v:off', '/s', '/c', '""%AGENT_DESK_CODEX_BIN%" app-server"'],
+    env: { ...env, AGENT_DESK_CODEX_BIN: exe },
+    windowsVerbatimArguments: true,
+    mode: 'cmd-wrapper',
+  });
+  assert.equal(resolveCodexAppServerSpawn(bat, { COMSPEC: 'custom-cmd.exe' }, options).command, 'custom-cmd.exe');
+  assert.equal(
+    resolveCodexAppServerSpawn(bat, { ComSpec: 'preferred.exe', COMSPEC: 'other.exe' }, options).command,
+    'preferred.exe',
+  );
+  assert.deepEqual(env, { CODEX_HOME: dir });
+
+  for (const character of ['\r', '\n', '\0', '"']) {
+    const invalid = path.join(dir, 'bad' + character + '.cmd');
+    assert.throws(() => resolveCodexAppServerSpawn(invalid, env, options), /路径包含无效字符/);
+  }
+});
+
+const mockCodexAppServer = String.raw`
+const assert = require('node:assert/strict');
+const { createInterface } = require('node:readline');
+assert.deepEqual(process.argv.slice(2), ['app-server']);
+
+let initialized = false;
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'notifications/initialized') {
+    initialized = true;
+    return;
+  }
+  let result = {};
+  if (method === 'initialize') {
+    assert.equal(params.clientInfo.version, '1.4.0');
+  } else {
+    assert.equal(method, 'account/rateLimits/read');
+    assert.ok(initialized);
+    result = {
+      rateLimits: {
+        planType: 'plus',
+        primary: { usedPercent: 12, windowDurationMins: 300 },
+        secondary: { usedPercent: 36, windowDurationMins: 10080 },
+      },
+    };
+  }
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
+});
+`;
+
+for (const mode of ['node-script', 'cmd-wrapper']) {
+  test(`Windows live Codex quota works through ${mode}`, { skip: process.platform !== 'win32' }, async (t) => {
+    const dir = freshDir(mode === 'node-script' ? 'codex-npm-global' : 'codex shim & (standalone) ! %SystemRoot%');
+    const home = freshDir('live-codex-home');
+    const shim = path.join(dir, 'codex');
+    const cmd = shim + '.cmd';
+
+    if (mode === 'node-script') {
+      const codexJs = path.join(dir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+      fs.mkdirSync(path.dirname(codexJs), { recursive: true });
+      fs.writeFileSync(codexJs, mockCodexAppServer);
+      fs.writeFileSync(shim, '#!/bin/sh\nexit 98\n');
+      fs.writeFileSync(cmd, '@exit /b 99\r\n');
+    } else {
+      fs.writeFileSync(path.join(dir, 'mock-app-server.cjs'), mockCodexAppServer);
+      fs.writeFileSync(cmd, '@echo off\r\n"%AGENT_DESK_TEST_NODE%" "%~dp0mock-app-server.cjs" %*\r\n');
+    }
+
+    const env = {
+      CODEX_BIN: mode === 'node-script' ? shim : cmd,
+      AGENT_DESK_TEST_NODE: process.execPath,
+    };
+    const previousEnv = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+    t.after(() => {
+      for (const [key, value] of Object.entries(previousEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    });
+    Object.assign(process.env, env);
+
+    // Isolate the module-level live refresh cooldown for each scenario.
+    const backendUrl = new URL('../src/backend.mjs', import.meta.url);
+    backendUrl.searchParams.set('fixture', mode);
+    const backend = await import(backendUrl);
+    const quota = await backend.readCodexQuota(home, { refreshLive: true });
+    assert.equal(quota.source, 'live-rpc', quota.warning);
+    assert.equal(quota.available, true);
+    assert.equal(quota.planType, 'plus');
+    assert.equal(quota.fiveHour.remainingPercent, 88);
+    assert.equal(quota.weekly.remainingPercent, 64);
+  });
+}
+
 test('syncGlobalConfig edits top-level keys only and preserves all sections verbatim', () => {
   const fakeCodex = freshDir('codex-toml');
   const projectTable = `[projects.${JSON.stringify(path.join(TEST_ROOT, 'example-project'))}]`;
@@ -650,9 +1003,7 @@ test('banner uploads replace the composition and reset restores the built-in cro
   assert.deepEqual(readBannerPosition(dir), DEFAULT_BANNER_POSITION);
 });
 
-test('DSH PowerShell launcher emits reasoning effort only when applicable or explicitly overridden', {
-  skip: process.platform !== 'win32',
-}, (t) => {
+function createDshLauncherFixture(t) {
   const fixture = freshDir('dsh-launcher');
   for (const dir of ['scripts', 'src', 'data']) fs.mkdirSync(path.join(fixture, dir));
   const launcher = path.join(fixture, 'scripts', 'run-dsh-agent.ps1');
@@ -660,22 +1011,65 @@ test('DSH PowerShell launcher emits reasoning effort only when applicable or exp
   fs.copyFileSync(path.join(PLUGIN_ROOT, 'src', 'backend.mjs'), path.join(fixture, 'src', 'backend.mjs'));
 
   const fakeDsh = path.join(fixture, 'fake-dsh.cmd');
-  fs.writeFileSync(fakeDsh, '@echo off\r\nnode "%~dp0fake-dsh.cjs" "%~4"\r\n');
-  fs.writeFileSync(path.join(fixture, 'fake-dsh.cjs'), [
-    "const fs = require('node:fs');",
-    'fs.readFileSync(0);',
-    "process.stdout.write(fs.readFileSync(process.argv[2], 'utf8'));",
-  ].join('\n'));
+  fs.writeFileSync(fakeDsh, '@echo off\r\nnode "%~dp0fake-dsh.cjs" "%~4" "%~5"\r\n');
+  fs.writeFileSync(path.join(fixture, 'fake-dsh.cjs'), String.raw`
+const fs = require('node:fs');
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const scenario = process.env.DESK_TEST_SCENARIO;
+const json = process.argv[3] === '--json';
+const emit = (type) => process.stdout.write(JSON.stringify({ type }) + '\n');
+async function reasoningFor(ms) {
+  if (!json) {
+    // Split the reasoning header across separate reads, then stream without newlines.
+    process.stderr.write('\ndsh: reas');
+    await sleep(120);
+    process.stderr.write('oning:\r\n');
+  }
+  const pulse = () => {
+    if (json) emit('thinking');
+    else process.stderr.write('thinking ');
+  };
+  const start = Date.now();
+  do {
+    pulse();
+    await sleep(75);
+  } while (Date.now() - start < ms);
+  pulse();
+}
 
-  const run = (...args) => spawnSync('powershell.exe', [
+async function main() {
+  fs.readFileSync(0);
+  if (scenario === 'overlay') {
+    process.stdout.write(fs.readFileSync(process.argv[2], 'utf8'));
+    return;
+  }
+  if (scenario === 'tool') {
+    await reasoningFor(600);
+    if (json) emit('tool_start');
+    await sleep(2200);
+  } else if (scenario === 'rounds') {
+    await reasoningFor(1300);
+    if (json) emit('tool_start');
+    await sleep(250);
+    await reasoningFor(1300);
+  } else {
+    await reasoningFor(2600);
+  }
+  if (json) emit('result');
+  else process.stdout.write('done\n');
+}
+main().catch((error) => { console.error(error); process.exitCode = 1; });
+`);
+
+  const run = (scenario, ...args) => spawnSync('powershell.exe', [
     '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', ...args,
   ], {
-    env: { ...process.env, DESK_TEST_LAUNCHER: launcher },
+    env: { ...process.env, DESK_TEST_LAUNCHER: launcher, DESK_TEST_SCENARIO: scenario },
     encoding: 'utf8',
     timeout: 15_000,
     windowsHide: true,
   });
-  const parsed = run('-Command', [
+  const parsed = run('overlay', '-Command', [
     '$tokens = $null; $errors = $null;',
     '[void][System.Management.Automation.Language.Parser]::ParseFile($env:DESK_TEST_LAUNCHER, [ref]$tokens, [ref]$errors);',
     'if ($errors.Count) { $errors | Out-String; exit 1 }',
@@ -687,39 +1081,93 @@ test('DSH PowerShell launcher emits reasoning effort only when applicable or exp
   assert.ifError(parsed.error);
   assert.equal(parsed.status, 0, parsed.stderr || parsed.stdout);
 
-  const settingsFile = path.join(fixture, 'data', 'settings.json');
-  const launch = (dsh, override) => {
+  const dataDir = path.join(fixture, 'data');
+  const settingsFile = path.join(dataDir, 'settings.json');
+  const launch = (dsh, args = [], scenario = 'overlay') => {
     fs.writeFileSync(settingsFile, JSON.stringify({ dsh }));
-    return run('-File', launcher, '-Prompt', 'fixture prompt', '-WorkDir', fixture, '-DshPath', fakeDsh,
-      ...(override ? ['-ReasoningEffort', override] : []));
+    return run(scenario, '-File', launcher, '-Prompt', 'fixture prompt', '-WorkDir', fixture, '-DshPath', fakeDsh, ...args);
   };
+  return { launch, dataDir };
+}
+
+test('DSH PowerShell launcher applies settings and explicit effort overrides', {
+  skip: process.platform !== 'win32',
+}, (t) => {
+  const fixture = createDshLauncherFixture(t);
+  if (!fixture) return;
+  const { launch, dataDir } = fixture;
   const qwen = { provider: 'qwen', model: 'qwen-reasoning' };
+  const desktopPatch = path.join(TEST_HOMES.DSH_HOME, 'profiles', 'desktop', 'cordis.patch.yml');
+  const originalDesktop = fs.readFileSync(desktopPatch, 'utf8');
   for (const [label, dsh, override, expected] of [
-    ['official default', {}, undefined, 'high'],
+    ['official default', {}, undefined, 'off'],
+    ['official saved and overridden', { reasoningEffort: 'high' }, 'max', 'max'],
     ['official saved and trimmed', { reasoningEffort: ' low ' }, undefined, 'low'],
-    ['official invalid saved value', { reasoningEffort: 'medium' }, undefined, 'high'],
+    ['official invalid saved value', { reasoningEffort: 'medium' }, undefined, 'off'],
     ['official account override', { provider: 'deepseek-account', reasoningEffort: 'low' }, 'off', 'off'],
+    ['third-party default with no declaration', { ...qwen, model: 'qwen3.8-flash' }, undefined, 'off'],
     ['third-party matching declaration', { ...qwen, reasoningEffort: ' max ' }, undefined, 'max'],
     ['third-party flow declaration', { ...qwen, model: 'qwen-flow', reasoningEffort: 'xhigh' }, undefined, 'xhigh'],
-    ['third-party undeclared value', { ...qwen, reasoningEffort: 'low' }, undefined, null],
-    ['third-party absent declaration', { ...qwen, model: 'qwen3.8-flash', reasoningEffort: 'high' }, undefined, null],
+    ['third-party undeclared value', { ...qwen, reasoningEffort: 'low' }, undefined, 'low'],
+    ['third-party absent declaration', { ...qwen, model: 'qwen3.8-flash', reasoningEffort: 'high' }, undefined, 'high'],
     ['third-party false declaration', { ...qwen, model: 'qwen-false', reasoningEffort: 'high' }, undefined, null],
-    ['third-party explicit override', { ...qwen, model: 'qwen3.8-flash' }, 'medium', 'medium'],
+    ['third-party explicit override', { ...qwen, model: 'qwen3.8-flash', reasoningEffort: 'high' }, 'medium', 'medium'],
   ]) {
-    const launched = launch(dsh, override);
+    const launched = launch(dsh, override ? ['-ReasoningEffort', override] : []);
     assert.ifError(launched.error);
     assert.equal(launched.status, 0, label + ' - ' + (launched.stderr || launched.stdout));
+    const official = dsh.provider !== 'qwen';
     assert.match(launched.stdout, /^- id: llm-pi-ai\r?$/m, label);
+    if (official) {
+      const thinking = expected === 'off' ? /^    thinking: disabled\r?$/gm : /^    thinking: enabled\r?$/gm;
+      assert.equal(launched.stdout.match(thinking)?.length, 2, label);
+    } else if (expected !== null) {
+      assert.match(launched.stdout, /supportsDeveloperRole: false\r?\n +thinkingFormat: qwen/, label);
+    }
     const overlay = launched.stdout.split('- id: agent-default-model')[1];
     assert.ok(overlay, label);
     const effort = overlay.match(/^    reasoningEffort: "([^"]+)"\r?$/m)?.[1] ?? null;
     assert.equal(effort, expected, label);
   }
-  const rejected = launch({}, 'medium');
+  const rejected = launch({}, ['-ReasoningEffort', 'medium']);
   assert.ifError(rejected.error);
   assert.notEqual(rejected.status, 0);
   assert.match(rejected.stderr, /off、low、high、max.*medium/);
-  assert.deepEqual(fs.readdirSync(path.join(fixture, 'data')), ['settings.json']);
+  assert.equal(fs.readFileSync(desktopPatch, 'utf8'), originalDesktop);
+  assert.deepEqual(fs.readdirSync(dataDir), ['settings.json']);
+});
+
+test('DSH PowerShell launcher trips the fuse only for continuous thinking', {
+  skip: process.platform !== 'win32',
+}, async (t) => {
+  const fixture = createDshLauncherFixture(t);
+  if (!fixture) return;
+  const { launch, dataDir } = fixture;
+
+  for (const [label, scenario, saved, args, status] of [
+    ['continuous stderr reasoning times out', 'continuous', 0, ['-MaxThinkingSec', '2'], 125],
+    ['tool work after 0.6 s of thinking completes', 'tool', null, ['-MaxThinkingSec', '2'], 0],
+    ['disabled fuse permits prolonged thinking', 'continuous', 60, ['-MaxThinkingSec', '0'], 0],
+    ['invalid saved threshold falls back to the default', 'continuous', 2, [], 0],
+    ['a new stderr marker restarts the timer', 'rounds', null, ['-MaxThinkingSec', '2'], 0],
+    ['continuous JSON thinking times out', 'continuous', null, ['-Json', '-MaxThinkingSec', '2'], 125],
+    ['a JSON tool event ends the thinking round', 'rounds', null, ['-Json', '-MaxThinkingSec', '2'], 0],
+  ]) {
+    await t.test(label, () => {
+      const dsh = saved === null ? {} : { maxThinkingSec: saved };
+      const launched = launch(dsh, args, scenario);
+      assert.ifError(launched.error);
+      assert.equal(launched.status, status, launched.stderr || launched.stdout);
+      if (status === 125) {
+        assert.match(launched.stderr, /思考超时熔断.*阈值 2 秒.*已运行.*请切回 off 或拆小任务后重试/);
+        assert.doesNotMatch(launched.stdout, /done|"type":"result"/);
+      } else {
+        assert.doesNotMatch(launched.stderr, /思考超时熔断/);
+        assert.match(launched.stdout, args.includes('-Json') ? /"type":"result"/ : /done/);
+      }
+      assert.deepEqual(fs.readdirSync(dataDir), ['settings.json']);
+    });
+  }
 });
 
 test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and tools', async () => {
@@ -752,7 +1200,7 @@ test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and to
   try {
     await client.connect(transport, { timeout: 15_000 });
     assert.equal(client.getServerVersion().name, 'antigravity-codex-dsh-desk');
-    assert.equal(client.getServerVersion().version, '1.3.0');
+    assert.equal(client.getServerVersion().version, '1.4.0');
 
     const toolsRes = await client.listTools();
     const openTool = toolsRes.tools.find((t) => t.name === 'open_agent_desk');
@@ -770,6 +1218,7 @@ test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and to
     assert.equal(appOnlyTool.inputSchema.properties.fastMode.type, 'boolean');
     assert.deepEqual(appOnlyTool.inputSchema.properties.dsh.properties.reasoningEffort.enum,
       ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+    assert.equal(appOnlyTool.inputSchema.properties.dsh.properties.maxThinkingSec.type, 'integer');
 
     const resourcesRes = await client.listResources();
     const uiRes = resourcesRes.resources.find((r) => r.uri === 'ui://antigravity-codex-dsh-desk/app.html');
@@ -791,7 +1240,7 @@ test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and to
       'codexMissingNotice', 'dshMissingNotice',
       'dshUpdatedLabel', 'dshSourceBadge', 'btnRefreshDsh', 'dshRefreshIcon',
       'dshWarningNotice', 'dshPricingBadge', 'dshPricingDetail', 'dshBalanceBreakdown',
-      'dshEffortField', 'dshEffortLabel', 'dshEffortHint', 'dshEffortBar', 'dshEffortDesc',
+      'dshEffortField', 'dshEffortLabel', 'dshEffortHint', 'dshEffortBar', 'dshEffortDesc', 'dshMaxThinkingSelect',
     ]) {
       assert.ok(readRes.contents[0].text.includes(`id="${id}"`), `missing UI marker ${id}`);
     }
@@ -823,7 +1272,7 @@ test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and to
     assert.ok(!resetRes.isError, JSON.stringify(resetRes.content));
     assert.deepEqual(resetRes.structuredContent, { bannerDataUrl: null, bannerPosition: DEFAULT_BANNER_POSITION });
 
-    const dshPatch = { enabled: false, provider: 'qwen', model: 'qwen3.8-flash', reasoningEffort: 'max', maxTotalTimeoutSec: 1200 };
+    const dshPatch = { enabled: false, provider: 'qwen', model: 'qwen3.8-flash', reasoningEffort: 'max', maxTotalTimeoutSec: 1200, maxThinkingSec: 45 };
     const updateRes = await client.callTool({
       name: 'desk_update_settings',
       arguments: { maxTotalTimeoutSec: 900, dsh: dshPatch, fastMode: true },
@@ -839,6 +1288,12 @@ test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and to
       name: 'desk_update_settings', arguments: { dsh: { reasoningEffort: 'ultra' } },
     });
     assert.equal(invalidEffort.isError, true);
+    for (const maxThinkingSec of [14, 601, 30.5, '60']) {
+      const invalidLimit = await client.callTool({
+        name: 'desk_update_settings', arguments: { dsh: { maxThinkingSec } },
+      });
+      assert.equal(invalidLimit.isError, true);
+    }
     assert.deepEqual(readSettings(dataDir).dsh, expectedDsh);
 
     const callRes = await client.callTool({ name: 'open_agent_desk', arguments: {} });
@@ -857,19 +1312,21 @@ test('MCP stdio server exposes MCP App metadata, entrypoints, UI resource and to
     assert.deepEqual(callRes.structuredContent.settings.dsh, expectedDsh);
     assert.match(callRes.content[0].text, /静默 300s \/ 兜底 900s/);
     assert.match(callRes.content[0].text, /⚡极速/);
-    assert.match(callRes.content[0].text, /\(qwen\/qwen3\.8-flash · 静默 240s \/ 兜底 1200s\)/);
+    assert.match(callRes.content[0].text, /\(qwen\/qwen3\.8-flash · max · 静默 240s \/ 兜底 1200s \/ 思考熔断 45s\)/);
     assert.ok(callRes.structuredContent.dshCatalog.providers.some(({ id }) => id === 'qwen'));
     assert.equal(callRes.structuredContent.dshCatalog.dshHome, TEST_HOMES.DSH_HOME);
     assert.equal(callRes.structuredContent.dshUsage.balance, 8.25);
     assert.equal(callRes.structuredContent.dshUsage.todayUsage, 0.125);
 
     for (const [dsh, summary] of [
-      [{ model: 'qwen-reasoning' }, /\(qwen\/qwen-reasoning · max · 静默 240s/],
+      [{ model: 'qwen-reasoning', maxThinkingSec: 0 }, /\(qwen\/qwen-reasoning · max · .*思考熔断 关闭/],
       [{ provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'low' }, /\(deepseek-official\/deepseek-flash · low · 静默 240s/],
     ]) {
       const changed = await client.callTool({ name: 'desk_update_settings', arguments: { dsh } });
       assert.ok(!changed.isError, JSON.stringify(changed.content));
       const next = await client.callTool({ name: 'desk_get_state', arguments: {} });
+      assert.equal(next.structuredContent.settings.dsh.maxThinkingSec, 0);
+      assert.equal(readSettings(dataDir).dsh.maxThinkingSec, 0);
       assert.match(next.content[0].text, summary);
     }
   } finally {

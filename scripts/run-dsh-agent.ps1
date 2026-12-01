@@ -21,7 +21,9 @@ param(
     [string]$SettingsPath = "",
     [string]$DshPath,
     [ValidateRange(0, 2147483647)]
-    [int]$MaxTotalTimeoutSec = 0
+    [int]$MaxTotalTimeoutSec = 0,
+    [ValidateRange(-1, 2147483647)]
+    [int]$MaxThinkingSec = -1
 )
 
 $ErrorActionPreference = "Stop"
@@ -72,32 +74,44 @@ $effectiveModel = $effectiveModel.Trim()
 $officialProviders = @("deepseek-official", "deepseek-account")
 $officialEfforts = @("off", "low", "high", "max")
 $isOfficial = $effectiveProvider -cin $officialProviders
-$hasEffortOverride = $PSBoundParameters.ContainsKey("ReasoningEffort")
-$candidateEffort = if ($desk.reasoningEffort -is [string]) { $desk.reasoningEffort.Trim() } else { "" }
-$emitReasoningEffort = ""
-if ($hasEffortOverride) {
+$allowedEfforts = if ($isOfficial) { $officialEfforts } else { @("off", "minimal", "low", "medium", "high", "xhigh", "max") }
+$emitReasoningEffort = "off"
+if ($PSBoundParameters.ContainsKey("ReasoningEffort")) {
     $emitReasoningEffort = $ReasoningEffort.ToLowerInvariant()
-    if ($isOfficial -and $emitReasoningEffort -cnotin $officialEfforts) {
+    if ($emitReasoningEffort -cnotin $allowedEfforts) {
         throw "DeepSeek 官方渠道的推理强度仅支持 off、low、high、max，收到：$ReasoningEffort。"
     }
-} elseif ($isOfficial) {
-    $emitReasoningEffort = if ($candidateEffort -cin $officialEfforts) { $candidateEffort } else { "high" }
+} elseif ($desk.reasoningEffort -is [string] -and $desk.reasoningEffort.Trim() -cin $allowedEfforts) {
+    $emitReasoningEffort = $desk.reasoningEffort.Trim()
 }
 
-function Get-DshDeclaredEfforts([string]$LlmYaml, [string]$ProviderId, [string]$ModelId) {
-    $inputJson = ConvertTo-Json -InputObject @($LlmYaml, $ProviderId, $ModelId) -Compress
+$effectiveMaxThinkingSec = 60
+if ($MaxThinkingSec -ge 0) {
+    $effectiveMaxThinkingSec = $MaxThinkingSec
+} elseif (($desk.maxThinkingSec -is [int] -or $desk.maxThinkingSec -is [long] -or $desk.maxThinkingSec -is [double]) -and
+    ($desk.maxThinkingSec -eq 0 -or ($desk.maxThinkingSec -ge 15 -and $desk.maxThinkingSec -le 600)) -and
+    $desk.maxThinkingSec -eq [Math]::Truncate($desk.maxThinkingSec)) {
+    $effectiveMaxThinkingSec = $desk.maxThinkingSec
+}
+
+function Write-DshOverlay([string]$FilePath, [string]$LlmYaml) {
+    $inputJson = ConvertTo-Json -InputObject @{
+        llmYaml = $LlmYaml
+        provider = $effectiveProvider
+        model = $effectiveModel
+        reasoningEffort = $emitReasoningEffort
+    } -Compress
     $base64 = [Convert]::ToBase64String($utf8NoBom.GetBytes($inputJson))
     $backendPath = Join-Path (Split-Path -Parent $PSScriptRoot) "src\backend.mjs"
-    $efforts = $base64 | & node --input-type=module -e '
+    $base64 | & node --input-type=module -e '
         import fs from ''node:fs'';
         import { pathToFileURL } from ''node:url'';
-        const { readDshDeclaredEfforts } = await import(pathToFileURL(process.argv[1]));
+        const [backendPath, overlayPath] = process.argv.slice(1);
+        const { buildDshOverlayYaml } = await import(pathToFileURL(backendPath));
         const input = Buffer.from(fs.readFileSync(0, ''utf8''), ''base64'').toString(''utf8'');
-        const efforts = readDshDeclaredEfforts(...JSON.parse(input));
-        for (const effort of efforts) console.log(effort);
-    ' -- $backendPath
-    if ($LASTEXITCODE -ne 0) { throw "读取 DSH 第三方模型推理档位失败。" }
-    return $efforts
+        fs.writeFileSync(overlayPath, buildDshOverlayYaml(JSON.parse(input)), ''utf8'');
+    ' -- $backendPath $FilePath
+    if ($LASTEXITCODE -ne 0) { throw "生成 DSH 临时配置失败。" }
 }
 
 function Find-DshCli {
@@ -167,7 +181,7 @@ $dshHomePath = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path ([Environme
 $desktopPatch = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $dshHomePath "profiles\desktop\cordis.patch.yml"))
 
 # Preserve the complete desktop item, including provider configuration and environment references.
-$overlayItems = @()
+$llmYaml = ""
 if (Test-Path -LiteralPath $desktopPatch -PathType Leaf) {
     $desktopYaml = [System.IO.File]::ReadAllText($desktopPatch, $utf8NoBom)
     $topLevel = [regex]::Match($desktopYaml, '(?m)^(?<indent> *)-(?:[ \t]|\r?$)')
@@ -178,25 +192,11 @@ if (Test-Path -LiteralPath $desktopPatch -PathType Leaf) {
             $normalized = $item -replace "(?m)^$indent", ""
             $normalized = $normalized -replace '(?ms)^ *(?:---|\.\.\.)[ \t]*(?:\r?\n|$).*', ''
             if ($normalized -match '(?m)^-[ \t]+id:[ \t]+(?:llm-pi-ai|"llm-pi-ai"|''llm-pi-ai'')[ \t]*(?:#.*)?\r?$') {
-                $overlayItems += $normalized.TrimEnd()
-                if (-not $isOfficial -and -not $hasEffortOverride -and $candidateEffort) {
-                    $declaredEfforts = @(Get-DshDeclaredEfforts $normalized $effectiveProvider $effectiveModel)
-                    if ($candidateEffort -cin $declaredEfforts) { $emitReasoningEffort = $candidateEffort }
-                }
+                $llmYaml = $normalized
                 break
             }
         }
     }
-}
-$overlayItems += @(
-    "- id: agent-default-model"
-    '  name: "@deepseek-ai/dsh-agent-default-model"'
-    "  config:"
-    "    provider: $(ConvertTo-Json -InputObject $effectiveProvider -Compress)"
-    "    model: $(ConvertTo-Json -InputObject $effectiveModel -Compress)"
-)
-if (-not [string]::IsNullOrWhiteSpace($emitReasoningEffort)) {
-    $overlayItems += "    reasoningEffort: $(ConvertTo-Json -InputObject $emitReasoningEffort -Compress)"
 }
 
 function Write-Utf8File([string]$FilePath, [string]$Content) {
@@ -277,7 +277,7 @@ $proc.StartInfo = $psi
 $started = $false
 $timedOut = $false
 try {
-    Write-Utf8File $overlayPath (($overlayItems -join [Environment]::NewLine) + [Environment]::NewLine)
+    Write-DshOverlay $overlayPath $llmYaml
     $started = $proc.Start()
     if (-not $started) { throw "无法启动 DSH CLI。" }
     $totalSw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -294,7 +294,46 @@ try {
     $inputClosed = $false
     $outText = if ($resolvedOutputFile) { [System.Text.StringBuilder]::new() }
 
+    $thinkingActive = $false
+    $thinkingSw = [System.Diagnostics.Stopwatch]::new()
+    $lastThinkingActivitySw = [System.Diagnostics.Stopwatch]::new()
+    $errLineCarry = ""
+    $outLineCarry = ""
+    $thinkingGraceSec = [Math]::Min(8.0, [Math]::Max(1.5, $effectiveMaxThinkingSec * 0.5))
+
     while ($true) {
+        $thinkingActivityReceived = $false
+        if ($null -ne $errRead -and $errRead.IsCompleted) {
+            $n = $errRead.GetAwaiter().GetResult()
+            if ($n -gt 0) {
+                $chunk = [string]::new($errBuffer, 0, $n)
+                [Console]::Error.Write($chunk)
+                $idleSw.Restart()
+                $errRead = $stderr.ReadAsync($errBuffer, 0, $errBuffer.Length)
+                if ($effectiveMaxThinkingSec -gt 0 -and -not $Json) {
+                    $lines = ($errLineCarry + $chunk) -split "\r?\n"
+                    $errLineCarry = $lines[-1]
+                    # Only retain unfinished lines that can start a reasoning marker.
+                    if (-not ($errLineCarry.StartsWith("dsh:") -or "dsh:".StartsWith($errLineCarry))) {
+                        $errLineCarry = " "
+                    }
+                    for ($i = 0; $i -lt $lines.Length - 1; $i++) {
+                        if ($lines[$i] -cmatch '^dsh:\s*reasoning:\s*$') {
+                            $thinkingActive = $true
+                            $thinkingSw.Restart()
+                            $lastThinkingActivitySw.Restart()
+                            $thinkingActivityReceived = $true
+                        }
+                    }
+                    if ($thinkingActive -and -not [string]::IsNullOrWhiteSpace($chunk)) {
+                        $lastThinkingActivitySw.Restart()
+                        $thinkingActivityReceived = $true
+                    }
+                }
+            } else {
+                $errRead = $null
+            }
+        }
         if ($null -ne $outRead -and $outRead.IsCompleted) {
             $n = $outRead.GetAwaiter().GetResult()
             if ($n -gt 0) {
@@ -303,23 +342,51 @@ try {
                 $idleSw.Restart()
                 if ($null -ne $outText) { [void]$outText.Append($chunk) }
                 $outRead = $stdout.ReadAsync($outBuffer, 0, $outBuffer.Length)
+                if ($effectiveMaxThinkingSec -gt 0) {
+                    if ($Json) {
+                        $lines = ($outLineCarry + $chunk) -split "\r?\n"
+                        $outLineCarry = $lines[-1]
+                        for ($i = 0; $i -lt $lines.Length - 1; $i++) {
+                            if ([string]::IsNullOrWhiteSpace($lines[$i])) { continue }
+                            try { $event = ConvertFrom-Json -InputObject $lines[$i] -ErrorAction Stop } catch { continue }
+                            if ($event.type -isnot [string]) { continue }
+                            if ($event.type -ceq "thinking") {
+                                if (-not $thinkingActive) {
+                                    $thinkingActive = $true
+                                    $thinkingSw.Restart()
+                                }
+                                $lastThinkingActivitySw.Restart()
+                                $thinkingActivityReceived = $true
+                            } else {
+                                $thinkingActive = $false
+                                $thinkingSw.Stop()
+                            }
+                        }
+                    } else {
+                        $thinkingActive = $false
+                        $thinkingSw.Stop()
+                    }
+                }
             } else {
                 $outRead = $null
-            }
-        }
-        if ($null -ne $errRead -and $errRead.IsCompleted) {
-            $n = $errRead.GetAwaiter().GetResult()
-            if ($n -gt 0) {
-                [Console]::Error.Write([string]::new($errBuffer, 0, $n))
-                $idleSw.Restart()
-                $errRead = $stderr.ReadAsync($errBuffer, 0, $errBuffer.Length)
-            } else {
-                $errRead = $null
             }
         }
         if (-not $inputClosed -and $write.IsCompleted) {
             $stdin.Close()
             $inputClosed = $true
+        }
+
+        if ($thinkingActive) {
+            if ($lastThinkingActivitySw.Elapsed.TotalSeconds -gt $thinkingGraceSec) {
+                $thinkingActive = $false
+                $thinkingSw.Stop()
+            } elseif ($thinkingActivityReceived -and $thinkingSw.Elapsed.TotalSeconds -ge $effectiveMaxThinkingSec) {
+                # Confirm the overrun with fresh reasoning output before killing a quiet process.
+                $timedOut = $true
+                $elapsed = '{0:F1}' -f $totalSw.Elapsed.TotalSeconds
+                [Console]::Error.WriteLine("DSH 触发思考超时熔断（阈值 $($effectiveMaxThinkingSec) 秒，已运行 $($elapsed) 秒），正在终止进程树。请切回 off 或拆小任务后重试。")
+                exit 125
+            }
         }
 
         if ($idleSw.Elapsed.TotalSeconds -ge $effectiveTimeout) {

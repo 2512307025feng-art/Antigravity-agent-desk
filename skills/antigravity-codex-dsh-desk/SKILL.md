@@ -14,7 +14,15 @@ description: 打开子代理控制台（Codex + DSH DeepSeek/Qwen），查看 Co
 
 ## 3. 委派给 DSH（DeepSeek / Qwen）子代理
 
-当用户要求调用 DeepSeek、DSH 或千问（Qwen）作为子代理，且面板中 `dsh.enabled` 为开启状态时，使用 `~/.gemini/config/plugins/antigravity-codex-dsh-desk/scripts/run-dsh-agent.ps1`。脚本读取面板的渠道、模型、权限和超时设置，并为本次调用通过 `--patch` 注入 `desktop/cordis.patch.yml` 中配置的自定义渠道。
+当用户要求调用 DeepSeek、DSH 或千问（Qwen）作为子代理，且面板中 `dsh.enabled` 为开启状态时，使用 `~/.gemini/config/plugins/antigravity-codex-dsh-desk/scripts/run-dsh-agent.ps1`。脚本读取面板的渠道、模型、推理强度、权限和超时设置，并为本次调用通过 `--patch` 注入 `desktop/cordis.patch.yml` 中配置的自定义渠道。
+
+**默认不思考（`off`），缺额替补用 `low`**。日常独立执行任务用 `off`。调度方先完成分析、拆解和决策，任务书只写明确可执行的动作。Codex 额度不足时，由主模型先把较复杂的任务拆成 2–4 个小步骤，DSH 最多切到 `low`（轻思考）。把大任务交给 `high` 或 `max` 容易触发长时间思考。
+
+显式传入的 `-ReasoningEffort` 优先于面板档位，未设置时用 `off`。临时 `--patch` 将所选档位应用到 DeepSeek 官方 API Key、账号渠道，以及 Qwen、GLM 等第三方渠道中支持思考的目标模型。
+
+**单轮思考超时熔断（退出码 `125`）**。连续思考超过面板阈值时，脚本终止进程树。默认阈值为 60 秒，面板可设为 `0` 关闭熔断。收到 `125` 后立即把任务拆得更细，用 `-ReasoningEffort off` 重新委派。
+
+可并发运行 2–4 个短生命周期实例。只读任务用 `-Mode read-only`，写入任务分别使用独立路径，再统一汇总。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File (Join-Path $HOME ".gemini/config/plugins/antigravity-codex-dsh-desk/scripts/run-dsh-agent.ps1") `
@@ -28,5 +36,7 @@ powershell -ExecutionPolicy Bypass -File (Join-Path $HOME ".gemini/config/plugin
 - `-Provider deepseek-official` 或 `-Provider qwen`
 - `-Model deepseek-flash` / `-Model qwen3.8-flash` / `-Model qwen3.7-plus` 等
 - `-Mode read-only` 或 `-Mode workspace-write`
+- `-ReasoningEffort off` 或 `-ReasoningEffort low`
 - `-TimeoutSec 240`
+- `-MaxThinkingSec 60`（单轮思考超时，`0` 关闭熔断）
 - `-SessionId <id>`（续聊）

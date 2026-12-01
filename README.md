@@ -12,6 +12,8 @@
 
 准备 Node.js 22 或以上版本及支持 MCP Apps 的 Antigravity。运行代理脚本还需要 PowerShell，以及对应的 Codex CLI 或 DeepSeek Harness。
 
+Windows 上的 Codex 实时额度刷新兼容 Microsoft Store 版 `codex.exe` 和 `npm i -g @openai/codex` 安装的 CLI。控制台会自动识别 npm 生成的 `codex.cmd`，无需手动指定 `.exe`。
+
 ### 方式一：npx 一键安装 / 无损升级（推荐）
 
 ```sh
@@ -58,10 +60,12 @@ node scripts/build-ui.mjs
 在面板里管理 Codex 和 DSH（DeepSeek Harness）子代理，并查看 Codex 5 小时与一周额度、DeepSeek 余额和当日用量。
 
 - **单代理自动探测**在打开控制台时检测本机 CLI。首次打开且仅安装其中一个 CLI 时，控制台会启用已安装的代理并保存开关设置，缺失的 CLI 会在对应页签显示提示。仅安装 DSH 时，控制台默认打开 DSH 页签。已有设置文件时沿用保存的开关。
-- **双代理控制**可独立启停 Codex 与 DeepSeek Harness，分别设置模型、推理强度、权限和超时。DeepSeek 官方渠道原生支持 `off` / `low` / `high`（默认）/ `max` 四档推理强度；第三方兼容渠道（如 Qwen）按桌面 `cordis.patch.yml` 中的 `reasoningEfforts` 声明自动启用对应档位，未声明时自动置灰禁用。
+- **双代理控制**可独立启停 Codex 与 DeepSeek Harness，分别设置模型、推理强度、权限和超时。
+- **DSH 推理档位**默认使用 `off`（关闭思考）。在 Codex 额度不足、需要 DSH 替补且任务需要推理时，推荐使用 `low`。DeepSeek 官方渠道支持 `off` / `low` / `high` / `max`。Qwen、GLM 等第三方兼容渠道按 DSH 桌面版 `cordis.patch.yml` 中的 `reasoningEfforts` 声明启用对应档位，未声明时禁用档位选择。
 - **三套主题**包括「风绫 / 花月 / 墨月」。风绫默认横幅是原创 SVG 插画，也可以上传自己的图片，拖动调整构图、微调缩放并保存。
 - **Codex 极速推理**为支持的模型启用 `service_tier="priority"`，适用模型的速度约为 1.5× 或 2×，具体取决于模型。面板也可将模型、推理强度和速度档位同步到 Codex 全局 `config.toml`。
 - **双保险超时**同时监控无输出时长与任务总时长。关闭代理时启动脚本返回 `42`，触发超时后终止进程树并返回 `124`。
+- **DSH 单轮思考超时熔断**默认阈值为 60 秒。单轮持续思考达到阈值时终止进程树并返回退出码 `125`，可通过 `maxThinkingSec` 调整，设为 `0` 可关闭熔断。
 - **DeepSeek 实时余额与峰谷价**可手动刷新余额，失败后回退到本地账本。面板按北京时间显示 DeepSeek 官方渠道下一次峰谷价切换的倒计时，内置 2026 年节假日表。
 
 ## 常用命令
@@ -83,7 +87,7 @@ node scripts/build-ui.mjs
 | `AGENT_DESK_DATA_DIR` | MCP 服务的数据目录，`--data-dir` 优先 | 使用插件内的 `data/` |
 | `AGENT_DESK_APP_HTML` | MCP 服务加载的界面文件 | 使用插件内的 `dist/app.html` |
 | `CODEX_HOME` | Codex 配置、模型缓存与会话目录 | 使用 `~/.codex` |
-| `CODEX_BIN` | Codex CLI 的完整路径。面板的实时额度 RPC 使用可直接执行的二进制。 | 启动脚本在 `PATH`、Windows 应用包及 npm 全局目录中检测 |
+| `CODEX_BIN` | Codex CLI 的路径。Windows 上的控制台支持原生程序、批处理 shim 和可自动补全后缀的路径 | 在 `PATH`、Windows 应用包及 npm 全局目录中检测 |
 | `DSH_HOME` | DSH 桌面配置、账本与凭据目录 | 使用 `~/.dsh` |
 | `DSH_CLI_PATH` | DSH CLI 的完整路径 | 控制台和启动脚本检查 `PATH`、Windows 卸载注册表和 DeepSeek Harness 常见安装目录 |
 

@@ -28,10 +28,11 @@ const DEFAULT_DSH_SETTINGS = Object.freeze({
   enabled: true,
   provider: 'deepseek-official',
   model: 'deepseek-flash',
-  reasoningEffort: 'high',
+  reasoningEffort: 'off',
   mode: 'workspace-write',
   timeoutSec: 240,
   maxTotalTimeoutSec: 1800,
+  maxThinkingSec: 60,
 });
 
 const TIMEOUT_VALIDATORS = {
@@ -49,6 +50,10 @@ const DSH_SETTING_VALIDATORS = {
   ],
   mode: [(value) => DSH_MODES.has(value), '必须为 read-only 或 workspace-write'],
   ...TIMEOUT_VALIDATORS,
+  maxThinkingSec: [
+    (value) => Number.isInteger(value) && (value === 0 || (value >= 15 && value <= 600)),
+    '必须为 0 或 15 到 600 之间的整数',
+  ],
 };
 
 export const DEFAULT_SETTINGS = Object.freeze({
@@ -287,11 +292,13 @@ function readYamlLines(filePath) {
 
 function parseYamlLines(content) {
   const lines = [];
-  for (const sourceLine of content.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+  const sourceLines = content.replace(/^\uFEFF/, '').split(/\r?\n/);
+  for (const [sourceIndex, sourceLine] of sourceLines.entries()) {
     const match = sourceLine.match(/^( *)(-[ \t]+)?("(?:\\.|[^"])*"|'(?:''|[^'])*'|[^#:\s][^:]*?):(?:[ \t]+(.*)|$)/);
     if (match) {
       const [, padding, dash, rawKey, rawValue] = match;
       lines.push({
+        sourceIndex,
         indent: padding.length,
         keyIndent: padding.length + (dash?.length || 0),
         sequence: Boolean(dash),
@@ -301,7 +308,7 @@ function parseYamlLines(content) {
       });
     } else {
       const dash = sourceLine.match(/^( *)-(?:[ \t]+#.*)?[ \t]*$/);
-      if (dash) lines.push({ indent: dash[1].length, sequence: true });
+      if (dash) lines.push({ sourceIndex, indent: dash[1].length, sequence: true });
     }
   }
   return lines;
@@ -318,44 +325,180 @@ function dshDesktopProviders(desktop) {
   return yamlMap(yamlMap(config?.children ?? []).get('providers')?.children ?? []);
 }
 
-function dshFlowEffortKeys(value = '') {
-  if (!value.startsWith('{')) return [];
-  const keys = [];
+function yamlFlowMap(value = '') {
+  if (!value.startsWith('{')) return null;
+  const entries = new Map();
   let depth = 0;
   let start = 1;
   for (const { 0: token, index } of value.matchAll(/"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[{}\[\],]/g)) {
     if (depth === 1 && (token === ',' || token === '}')) {
-      const key = value.slice(start, index).trim().match(/^("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[\w-]+)\s*(?::|$)/)?.[1];
-      if (key) keys.push(yamlScalar(key));
-      if (token === '}') return /^\s*(?:#.*)?$/.test(value.slice(index + 1)) ? keys : [];
+      const entry = value.slice(start, index).trimEnd();
+      const key = entry.match(/^(\s*)("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[\w-]+)\s*(?::|$)/);
+      if (key) {
+        const [, padding, name] = key;
+        entries.set(yamlScalar(name), { start: start + padding.length + name.length, end: start + entry.length });
+      }
+      if (token === '}') return /^\s*(?:#.*)?$/.test(value.slice(index + 1)) ? { entries, end: index } : null;
       start = index + 1;
     }
     if (token === '{' || token === '[') depth += 1;
     if (token === '}' || token === ']') depth -= 1;
   }
-  return [];
+  return null;
 }
 
 function dshDeclaredEfforts(model) {
   const node = model?.get('reasoningEfforts');
   if (!node) return [];
-  const entries = node.value ? new Set(dshFlowEffortKeys(node.rawValue)) : yamlMap(node.children);
+  const entries = node.value ? (yamlFlowMap(node.rawValue)?.entries ?? new Map()) : yamlMap(node.children);
   return DSH_EFFORT_ORDER.filter((key) => entries.has(key));
 }
 
-export function readDshDeclaredEfforts(llmYaml, providerId, modelId) {
+function dshReasoningDisabled(model) {
+  return /^false(?:[ \t]+#.*)?[ \t]*$/i.test(model?.get('reasoningEfforts')?.rawValue ?? '');
+}
+
+function findDshOverlayModel(llmYaml, providerId, modelId) {
   const providers = dshDesktopProviders(yamlSequence(parseYamlLines(llmYaml)));
   const provider = yamlMap(providers.get(providerId)?.children ?? []);
   const models = yamlSequence(provider.get('models')?.children ?? []);
-  return dshDeclaredEfforts(models.find((model) => model.get('id')?.value === modelId));
+  return { provider, model: models.find((model) => model.get('id')?.value === modelId) };
+}
+
+export function readDshDeclaredEfforts(llmYaml, providerId, modelId) {
+  return dshDeclaredEfforts(findDshOverlayModel(llmYaml, providerId, modelId).model);
+}
+
+function dshThinkingFormat(provider, model, baseURL) {
+  if (/qwen|dashscope|qianwen/i.test(`${provider} ${baseURL}`)) return 'qwen';
+  if (/glm|zai|zhipu/i.test(`${provider} ${model}`)) return 'zai';
+  if (/deepseek/i.test(model)) return 'deepseek';
+  return 'qwen-chat-template';
+}
+
+function fillDshModelMaps(llmYaml, model, effort, thinkingFormat, newline) {
+  // Keep the channel text intact outside the target model, including comments and environment references.
+  const lines = llmYaml.match(/[^\n]*\n|[^\n]+$/g);
+  const id = model.get('id');
+  const newBlocks = [];
+  const addAfter = (index, indent, fields) => {
+    if (!lines[index].endsWith('\n')) lines[index] += newline;
+    lines[index] += fields.map((field) => ' '.repeat(indent) + field + newline).join('');
+  };
+
+  const setScalar = (node, value) => {
+    const rawValue = node.rawValue ?? '';
+    const line = lines[node.sourceIndex].replace(/\r?\n$/, '');
+    const prefix = line.slice(0, line.length - rawValue.length).trimEnd();
+    const suffix = rawValue.replace(/^(?:"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^#].*?(?=[ \t]+#|$))/, '');
+    lines[node.sourceIndex] = prefix + (value ? ' ' + value : '') + (suffix.startsWith('#') ? ' ' : '') + suffix + newline;
+    lines.fill('', node.sourceIndex + 1, (node.children.at(-1)?.sourceIndex ?? node.sourceIndex) + 1);
+  };
+
+  const enabledEffort = effort === 'off' ? 'low' : effort;
+  for (const [key, fields] of [
+    ['reasoningEfforts', { off: 'null', [enabledEffort]: enabledEffort }],
+    ['compat', { supportsDeveloperRole: 'false', thinkingFormat }],
+  ]) {
+    const node = model.get(key);
+    if (!node) {
+      newBlocks.push(`${key}:`, ...Object.entries(fields).map(([name, value]) => `  ${name}: ${value}`));
+      continue;
+    }
+
+    const flow = node.value ? yamlFlowMap(node.rawValue) : null;
+    const children = yamlMap(node.children);
+    if (node.value ? !flow : node.children.length > 0 && !children.size) {
+      setScalar(node, '');
+      addAfter(node.sourceIndex, node.indent + 2,
+        Object.entries(fields).map(([name, value]) => `${name}: ${value}`));
+      continue;
+    }
+    const missing = Object.entries(fields)
+      .filter(([name]) => !(flow?.entries ?? children).has(name))
+      .map(([name, value]) => `${name}: ${value}`);
+    if (flow) {
+      let line = lines[node.sourceIndex];
+      const valueOffset = line.replace(/\r?\n$/, '').length - node.rawValue.length;
+      if (missing.length) {
+        const prefix = node.rawValue.slice(0, flow.end).trimEnd();
+        const offset = valueOffset + prefix.length;
+        const separator = /[{,]$/.test(prefix) ? '' : ',';
+        const spacing = prefix.length === flow.end ? ' ' : '';
+        line = line.slice(0, offset) + separator + ' ' + missing.join(', ') + spacing + line.slice(offset);
+      }
+      const off = key === 'reasoningEfforts' && flow.entries.get('off');
+      if (off && !/^:\s*null$/i.test(node.rawValue.slice(off.start, off.end))) {
+        line = line.slice(0, valueOffset + off.start) + ': null' + line.slice(valueOffset + off.end);
+      }
+      lines[node.sourceIndex] = line;
+    } else {
+      const off = key === 'reasoningEfforts' && children.get('off');
+      if (off && !/^null(?:[ \t]+#.*)?[ \t]*$/i.test(off.rawValue ?? '')) setScalar(off, 'null');
+      if (missing.length) addAfter(node.sourceIndex, children.values().next().value?.indent ?? node.indent + 2, missing);
+    }
+  }
+
+  if (newBlocks.length) addAfter(id.sourceIndex, id.keyIndent, newBlocks);
+  return lines.join('');
+}
+
+export function buildDshOverlayYaml({ llmYaml = '', provider, model, reasoningEffort = 'off' }) {
+  const official = DSH_OFFICIAL_PROVIDERS.has(provider);
+  const allowed = official ? DSH_OFFICIAL_EFFORTS : DSH_EFFORT_ORDER;
+  const candidate = typeof reasoningEffort === 'string' ? reasoningEffort.trim() : '';
+  let effectiveEffort = allowed.includes(candidate) ? candidate : 'off';
+  const newline = llmYaml.match(/\r?\n/)?.[0] ?? '\n';
+  const patches = [];
+
+  if (llmYaml.trim()) patches.push(llmYaml);
+  if (official) {
+    const thinking = effectiveEffort === 'off' ? 'disabled' : 'enabled';
+    for (const [id, plugin] of [
+      ['llm-deepseek', 'dsh-llm-deepseek-api-key'],
+      ['llm-deepseek-account', 'dsh-llm-deepseek-account'],
+    ]) {
+      patches.push([
+        `- id: ${id}`,
+        `  name: "@deepseek-ai/${plugin}"`,
+        '  config:',
+        `    thinking: ${thinking}`,
+        `    reasoningEffort: ${effectiveEffort}`,
+      ].join(newline));
+    }
+  } else {
+    const target = findDshOverlayModel(llmYaml, provider, model);
+    if (dshReasoningDisabled(target.model)) {
+      effectiveEffort = '';
+    } else if (target.model) {
+      const format = dshThinkingFormat(provider, model, target.provider.get('baseURL')?.value ?? '');
+      patches[0] = fillDshModelMaps(llmYaml, target.model, effectiveEffort, format, newline);
+    }
+  }
+
+  const agent = [
+    '- id: agent-default-model',
+    '  name: "@deepseek-ai/dsh-agent-default-model"',
+    '  config:',
+    `    provider: ${JSON.stringify(provider)}`,
+    `    model: ${JSON.stringify(model)}`,
+  ];
+  if (effectiveEffort) agent.push(`    reasoningEffort: ${JSON.stringify(effectiveEffort)}`);
+  patches.push(agent.join(newline));
+  return patches.map((patch) => patch.endsWith('\n') ? patch : patch + newline).join('');
 }
 
 function dshCatalogModel(provider, id, name = id, model) {
   const official = DSH_OFFICIAL_PROVIDERS.has(provider);
-  const efforts = official ? [...DSH_OFFICIAL_EFFORTS] : dshDeclaredEfforts(model);
+  if (!official && dshReasoningDisabled(model)) {
+    return { id, name, reasoningSupported: false, efforts: [], defaultEffort: null };
+  }
+
+  const declared = official ? [] : dshDeclaredEfforts(model);
+  const efforts = declared.length ? [...new Set(['off', ...declared])] : [...DSH_OFFICIAL_EFFORTS];
   return {
-    id, name, reasoningSupported: efforts.length > 0, efforts,
-    defaultEffort: efforts.includes('high') ? 'high' : (efforts[0] ?? null),
+    id, name, reasoningSupported: true, efforts,
+    defaultEffort: efforts.includes('high') ? 'high' : declared[0],
   };
 }
 
@@ -931,13 +1074,15 @@ export function readLocalSessionQuota(codexHome) {
 const CLI_PROBE_TIMEOUT_MS = 5000;
 const CLI_MISS_CACHE_MS = 30_000;
 const CLI_PROBE_OPTIONS = { encoding: 'utf8', windowsHide: true, timeout: CLI_PROBE_TIMEOUT_MS };
+const WIN_CLI_EXTS = ['.exe', '.com', '.cmd', '.bat'];
 
 let cachedCodexBinary = null;
 let cachedDshBinary = null;
+let lastCodexBinOverride;
 let codexLastMissingAt = -Infinity;
 let dshLastMissingAt = -Infinity;
 
-function isCliFile(file) {
+function isRegularFile(file) {
   try {
     return Boolean(file && fs.statSync(file, { throwIfNoEntry: false })?.isFile());
   } catch {
@@ -945,15 +1090,49 @@ function isCliFile(file) {
   }
 }
 
+function isCliFile(file, platform = process.platform) {
+  return typeof file === 'string' && isRegularFile(file) &&
+    (platform !== 'win32' || WIN_CLI_EXTS.includes(path.extname(file).toLowerCase()));
+}
+
+export function resolveCliCandidate(file, platform = process.platform) {
+  if (isCliFile(file, platform)) return file;
+  if (platform !== 'win32' || typeof file !== 'string' || !file) return null;
+
+  const ext = path.extname(file);
+  if (WIN_CLI_EXTS.includes(ext.toLowerCase())) return null;
+  const stem = file.slice(0, file.length - ext.length);
+  return WIN_CLI_EXTS.map((suffix) => stem + suffix)
+    .find((candidate) => isCliFile(candidate, platform)) ?? null;
+}
+
+export function pickCliCandidate(candidates, platform = process.platform) {
+  const matches = candidates.filter((file) => isCliFile(file, platform));
+  if (platform !== 'win32') return matches[0] ?? null;
+
+  const priority = (file) => WIN_CLI_EXTS.indexOf(path.extname(file).toLowerCase());
+  return matches.sort((a, b) => priority(a) - priority(b))[0] ?? null;
+}
+
 function findCliOnPath(name) {
   const command = process.platform === 'win32' ? 'where.exe' : 'which';
   const result = spawnSync(command, [name], CLI_PROBE_OPTIONS);
   if (result.status !== 0) return null;
-  return result.stdout.split(/\r?\n/).map((line) => line.trim()).find(isCliFile) ?? null;
+  return pickCliCandidate(result.stdout.split(/\r?\n/).map((line) => line.trim()));
 }
 
 function findCodexBinary() {
-  if (isCliFile(process.env.CODEX_BIN)) return process.env.CODEX_BIN;
+  const override = process.env.CODEX_BIN;
+  if (override !== lastCodexBinOverride) {
+    lastCodexBinOverride = override;
+    cachedCodexBinary = null;
+    codexLastMissingAt = -Infinity;
+  }
+  const overrideBinary = resolveCliCandidate(override);
+  if (overrideBinary) {
+    codexLastMissingAt = -Infinity;
+    return overrideBinary;
+  }
   if (isCliFile(cachedCodexBinary)) return cachedCodexBinary;
   if (Date.now() - codexLastMissingAt < CLI_MISS_CACHE_MS) return null;
 
@@ -977,7 +1156,7 @@ function findCodexBinary() {
       const installDir = psRes.stdout.trim();
       if (installDir) {
         const exe = path.join(installDir, 'app', 'resources', 'codex.exe');
-        if (fs.existsSync(exe)) {
+        if (isCliFile(exe)) {
           cachedCodexBinary = exe;
           return exe;
         }
@@ -996,7 +1175,7 @@ function findCodexBinary() {
         .reverse();
       for (const pkg of pkgs) {
         const exe = path.join(winAppsRoot, pkg, 'app', 'resources', 'codex.exe');
-        if (fs.existsSync(exe)) {
+        if (isCliFile(exe)) {
           cachedCodexBinary = exe;
           return exe;
         }
@@ -1007,8 +1186,9 @@ function findCodexBinary() {
   }
 
   if (process.env.APPDATA) {
-    const npmBin = path.join(process.env.APPDATA, 'npm', 'codex.cmd');
-    if (fs.existsSync(npmBin)) {
+    const npmName = process.platform === 'win32' ? 'codex' : 'codex.cmd';
+    const npmBin = resolveCliCandidate(path.join(process.env.APPDATA, 'npm', npmName));
+    if (npmBin) {
       cachedCodexBinary = npmBin;
       return npmBin;
     }
@@ -1045,11 +1225,12 @@ function findWindowsDshBinary() {
   const programs = LOCALAPPDATA && path.join(LOCALAPPDATA, 'Programs');
   return [programs, ProgramFiles, ProgramW6432].filter(Boolean)
     .map((root) => path.join(root, 'DeepSeek Harness', cliPath))
-    .find(isCliFile) ?? null;
+    .find((file) => isCliFile(file)) ?? null;
 }
 
 function findDshBinary() {
-  if (isCliFile(process.env.DSH_CLI_PATH)) return process.env.DSH_CLI_PATH;
+  const overrideBinary = resolveCliCandidate(process.env.DSH_CLI_PATH);
+  if (overrideBinary) return overrideBinary;
   if (isCliFile(cachedDshBinary)) return cachedDshBinary;
   if (Date.now() - dshLastMissingAt < CLI_MISS_CACHE_MS) return null;
 
@@ -1171,17 +1352,60 @@ function resolveWindowsProxyEnv(baseEnv = process.env) {
   return env;
 }
 
+export function resolveCodexAppServerSpawn(
+  exe,
+  baseEnv = process.env,
+  { platform = process.platform, execPath = process.execPath } = {},
+) {
+  const ext = path.extname(exe).toLowerCase();
+  if (platform !== 'win32' || (ext !== '.cmd' && ext !== '.bat')) {
+    return {
+      command: exe,
+      args: ['app-server'],
+      env: { ...baseEnv },
+      windowsVerbatimArguments: false,
+      mode: 'direct',
+    };
+  }
+
+  const codexJs = path.join(path.dirname(exe), 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+  if (isRegularFile(codexJs)) {
+    return {
+      command: execPath,
+      args: [codexJs, 'app-server'],
+      env: { ...baseEnv },
+      windowsVerbatimArguments: false,
+      mode: 'node-script',
+    };
+  }
+
+  if (/[\r\n\0"]/.test(exe)) {
+    throw new Error('Codex 批处理文件路径包含无效字符');
+  }
+
+  // Expand the batch path inside quotes while keeping the command text fixed.
+  return {
+    command: baseEnv.ComSpec || baseEnv.COMSPEC || 'cmd.exe',
+    args: ['/d', '/v:off', '/s', '/c', '""%AGENT_DESK_CODEX_BIN%" app-server"'],
+    env: { ...baseEnv, AGENT_DESK_CODEX_BIN: exe },
+    windowsVerbatimArguments: true,
+    mode: 'cmd-wrapper',
+  };
+}
+
 async function queryLiveQuotaViaAppServer(codexHome) {
   const exe = findCodexBinary();
   if (!exe) {
-    throw new Error('未找到本机 codex.exe');
+    throw new Error('未找到本机 Codex CLI');
   }
 
+  const launch = resolveCodexAppServerSpawn(exe, { ...resolveWindowsProxyEnv(process.env), CODEX_HOME: codexHome });
   return new Promise((resolve, reject) => {
-    const child = spawn(exe, ['app-server'], {
+    const child = spawn(launch.command, launch.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      env: { ...resolveWindowsProxyEnv(process.env), CODEX_HOME: codexHome },
+      windowsVerbatimArguments: launch.windowsVerbatimArguments,
+      env: launch.env,
     });
 
     let settled = false;
@@ -1206,6 +1430,7 @@ async function queryLiveQuotaViaAppServer(codexHome) {
     }, LIVE_RPC_TIMEOUT_MS);
 
     child.on('error', (err) => finish(err));
+    child.stdin.on('error', (err) => finish(err));
     child.on('exit', (code) => {
       if (!settled) finish(new Error(`codex app-server 提前退出（code=${code}）`));
     });
@@ -1268,7 +1493,7 @@ async function queryLiveQuotaViaAppServer(codexHome) {
       id: 1,
       method: 'initialize',
       params: {
-        clientInfo: { name: 'antigravity-codex-dsh-desk', version: '1.3.0' },
+        clientInfo: { name: 'antigravity-codex-dsh-desk', version: '1.4.0' },
         capabilities: {},
       },
     });
