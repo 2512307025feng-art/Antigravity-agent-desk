@@ -34,9 +34,9 @@ function assertCopied(source, target) {
   }
 }
 
-test('--help 和 -h 显示 npx 用法', () => {
+test('--help 和 -h 显示安装器用法', () => {
   for (const flag of ['--help', '-h']) {
-    assert.match(runInstaller([flag]), /npx -y github:nianuo\/Antigravity-codex-dsh-desk/);
+    assert.match(runInstaller([flag]), /Antigravity-agent-desk 安装器/);
   }
 });
 
@@ -53,9 +53,9 @@ test('--dry-run 显示复制和构建计划且不创建目标目录', (t) => {
 test('全新安装完整复制白名单，不复制数据、Git 元数据或构建产物', (t) => {
   const target = path.join(tempDir(t), '安装 位置');
   const output = runInstaller(['--dir', target, '--skip-npm']);
-  assert.match(output, /v1\.3\.0/);
+  assert.match(output, /v1\.4\.0/);
   assert.match(output, /已完成全新安装/);
-  assert.match(output, /antigravity-codex-dsh-desk_desk/);
+  assert.match(output, /antigravity-agent-desk_desk/);
   assert.deepEqual(fs.readdirSync(target).sort(), [...files, ...directories].sort());
   for (const name of [...files, ...directories]) assertCopied(path.join(root, name), path.join(target, name));
 });
@@ -85,8 +85,8 @@ test('覆盖升级清理旧源码并按字节保留 data/', (t) => {
 test('默认安装迁移同级旧版个人配置，预览和再次安装保留数据', (t) => {
   const home = tempDir(t);
   const plugins = path.join(home, '.gemini', 'config', 'plugins');
-  const legacyData = path.join(plugins, 'codex-sol-desk', 'data');
-  const target = path.join(plugins, 'antigravity-codex-dsh-desk');
+  const legacyData = path.join(plugins, 'antigravity-codex-dsh-desk', 'data');
+  const target = path.join(plugins, 'antigravity-agent-desk');
   const data = path.join(target, 'data');
   fs.mkdirSync(path.join(legacyData, 'wallpapers'), { recursive: true });
   const oldSettings = '{ "enabled": false, "dsh": { "enabled": true } }\r\n';
@@ -100,7 +100,7 @@ test('默认安装迁移同级旧版个人配置，预览和再次安装保留�
 
   const output = run();
   assert.match(output, /已迁移旧版个人配置/);
-  assert.match(output, /手动移除旧目录 codex-sol-desk/);
+  assert.match(output, /手动移除旧目录 antigravity-codex-dsh-desk/);
   assertCopied(legacyData, data);
   assert.equal(fs.readFileSync(path.join(legacyData, 'settings.json'), 'utf8'), oldSettings);
 

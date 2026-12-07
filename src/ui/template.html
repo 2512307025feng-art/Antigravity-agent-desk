@@ -35,6 +35,9 @@
       <button type="button" class="agent-tab" id="dshTab" role="tab" aria-selected="false" aria-controls="dshPanel" tabindex="-1">
         <span class="status-dot off" id="dshStatusDot" aria-hidden="true"></span><span>DeepSeek Harness</span>
       </button>
+      <button type="button" class="agent-tab" id="copilotTab" role="tab" aria-selected="false" aria-controls="copilotPanel" tabindex="-1">
+        <span class="status-dot off" id="copilotStatusDot" aria-hidden="true"></span><span>GitHub Copilot</span>
+      </button>
     </div>
 
     <div class="agent-panel" id="codexPanel" role="tabpanel" aria-labelledby="codexTab" tabindex="0">
@@ -64,7 +67,7 @@
 
     <!-- Disabled / Warning Notice -->
     <div class="notice-bar warn" id="codexMissingNotice" role="status">
-      未检测到本机 Codex CLI。如果仅使用 DSH，保持本页开关关闭即可，不影响 DSH 正常运行。
+      未检测到本机 Codex CLI。如果仅使用其他子代理，保持本页开关关闭即可，不影响其余代理正常运行。
     </div>
     <div class="notice-bar" id="disabledNotice">
       <span>Codex 委派开关已关闭：Antigravity 调用 Codex 时将直接拦截并提示停用，不消耗额度。</span>
@@ -118,6 +121,50 @@
       </article>
     </section>
 
+    <section class="panel-card reset-opportunity-card" id="codexResetCard">
+      <div class="reset-opportunity-summary">
+        <div class="reset-opportunity-pills">
+          <span class="reset-opportunity-pill" id="codexResetCreditsPill">免费重置券：点「刷新实时余额」查询</span>
+          <span class="reset-opportunity-pill" id="codexExtraCreditsPill" hidden>额外点数：0</span>
+        </div>
+        <button type="button" class="btn btn-ghost reset-notice-toggle" id="btnToggleResetNoticeForm" aria-expanded="false" aria-controls="codexResetNoticeForm">+ 标记全局重置</button>
+      </div>
+
+      <div class="reset-global-banner" id="codexGlobalResetBanner" hidden>
+        <div class="reset-global-copy">
+          <div class="reset-global-heading">
+            <strong id="codexGlobalResetTitle">官方全局重置</strong>
+            <span id="codexGlobalResetClock"></span>
+          </div>
+          <div id="codexGlobalResetCountdown">距重置还剩 --</div>
+          <div class="reset-global-note" id="codexGlobalResetNote" hidden></div>
+        </div>
+        <button type="button" class="btn btn-ghost reset-banner-clear" id="btnClearResetNotice">清除</button>
+      </div>
+
+      <div class="weekly-waste-hint" id="codexWeeklyWasteHint" role="status" hidden></div>
+
+      <form class="reset-notice-form" id="codexResetNoticeForm" hidden>
+        <label class="reset-notice-field" for="resetNoticeAtInput">
+          <span>重置时间</span>
+          <input type="datetime-local" id="resetNoticeAtInput" required>
+        </label>
+        <label class="reset-notice-field" for="resetNoticeLabelInput">
+          <span>预告标题</span>
+          <input type="text" id="resetNoticeLabelInput" maxlength="80" placeholder="例如：OpenAI 官方全局额度重置">
+        </label>
+        <label class="reset-notice-field reset-notice-note" for="resetNoticeNoteInput">
+          <span>补充备注</span>
+          <input type="text" id="resetNoticeNoteInput" maxlength="200" placeholder="可选：如 12 月合池过渡补满（4:00 PM PST）">
+        </label>
+        <div class="reset-notice-actions">
+          <button type="submit" class="btn btn-primary" id="btnSaveResetNotice">保存预告</button>
+          <button type="button" class="btn btn-ghost" id="btnClearResetNoticeForm">清除</button>
+          <button type="button" class="btn btn-ghost" id="btnCancelResetNotice">取消</button>
+        </div>
+      </form>
+    </section>
+
     <!-- Model & Reasoning Controls -->
     <section class="panel-card">
       <div class="card-header">
@@ -143,10 +190,18 @@
           <div class="effort-desc" id="effortDesc">选择推理档位以平衡速度与深度。</div>
         </div>
 
+        <div class="field full">
+          <span class="field-label" id="codexModeLabel">权限模式</span>
+          <div class="effort-bar dsh-mode-bar" role="group" aria-labelledby="codexModeLabel">
+            <button type="button" class="effort-pill" data-codex-mode="read-only" aria-pressed="false" disabled>只读分析 <span>read-only</span></button>
+            <button type="button" class="effort-pill" data-codex-mode="workspace-write" aria-pressed="false" disabled>工作区写入 <span>workspace-write</span></button>
+          </div>
+        </div>
+
         <div class="field">
           <div class="field-label-row">
             <label class="field-label" for="timeoutSelect">无输出静默超时</label>
-            <span class="field-hint">有输出自动重置，静默超限强杀</span>
+            <span class="field-hint">有输出重置，静默超限先探针核验再强杀</span>
           </div>
           <select class="select-box" id="timeoutSelect">
             <option value="120">120 秒</option>
@@ -234,7 +289,7 @@
       </section>
 
       <div class="notice-bar warn" id="dshMissingNotice" role="status">
-        未检测到本机 DSH（DeepSeek Harness）CLI。如果仅使用 Codex，保持本页开关关闭即可，不影响 Codex 正常运行。
+        未检测到本机 DSH（DeepSeek Harness）CLI。如果仅使用其他子代理，保持本页开关关闭即可，不影响其余代理正常运行。
       </div>
       <div class="notice-bar" id="dshDisabledNotice">
         <span>DSH 子代理已停用，Antigravity 将拦截 DSH / Qwen 调用。</span>
@@ -288,7 +343,10 @@
             <div class="effort-desc" id="dshEffortDesc">选择推理档位以平衡响应速度与思考深度。</div>
           </div>
           <div class="field">
-            <label class="field-label" for="dshTimeoutSelect">无输出静默超时</label>
+            <div class="field-label-row">
+              <label class="field-label" for="dshTimeoutSelect">无输出静默超时</label>
+              <span class="field-hint">有输出重置，静默超限先探针核验再强杀</span>
+            </div>
             <select class="select-box" id="dshTimeoutSelect" disabled>
               <option value="120">120 秒</option>
               <option value="180">180 秒</option>
@@ -312,6 +370,150 @@
             <div class="effort-bar dsh-mode-bar" role="group" aria-labelledby="dshModeLabel">
               <button type="button" class="effort-pill" data-dsh-mode="read-only" aria-pressed="false" disabled>只读分析 <span>read-only</span></button>
               <button type="button" class="effort-pill" data-dsh-mode="workspace-write" aria-pressed="false" disabled>工作区写入 <span>workspace-write</span></button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div class="agent-panel" id="copilotPanel" role="tabpanel" aria-labelledby="copilotTab" tabindex="0" hidden>
+      <section class="panel-card agent-controls">
+        <div class="hero-top-row">
+          <div class="hero-meta">
+            <span id="copilotUpdatedLabel">本地缓存快照</span>
+            <span class="meta-pill plan" id="copilotAccountBadge" style="display:none;">@user</span>
+            <span class="meta-pill" id="copilotSourceBadge">本地缓存</span>
+          </div>
+          <button type="button" class="master-toggle" id="copilotToggle" role="switch" aria-checked="false" aria-label="GitHub Copilot 子代理" disabled>
+            <span class="master-toggle-label" id="copilotToggleText">正在读取 Copilot 设置…</span>
+            <span class="switch-track" id="copilotSwitchTrack" aria-hidden="true"><span class="switch-thumb"></span></span>
+          </button>
+        </div>
+        <div class="hero-actions">
+          <button type="button" class="btn btn-primary" id="btnRefreshCopilot" disabled>
+            <svg id="copilotRefreshIcon" aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            <span>实时刷新</span>
+          </button>
+        </div>
+      </section>
+
+      <div class="notice-bar warn" id="copilotMissingNotice" role="status">
+        未检测到本机 GitHub Copilot CLI（copilot.exe）。如果仅使用其他子代理，保持本页开关关闭即可。
+      </div>
+      <div class="notice-bar" id="copilotDisabledNotice">
+        <span>GitHub Copilot 子代理已停用，Antigravity 将拦截 Copilot 委派调用。</span>
+      </div>
+      <div class="notice-bar warn" id="copilotWarningNotice" role="status"></div>
+
+      <section class="quota-grid">
+        <article class="quota-card hero-plum copilot-metric">
+          <div class="quota-head">
+            <h2 class="section-label"><span class="petal"></span>Copilot 额度快照</h2>
+            <div class="dsh-balance-badges">
+              <span class="meta-pill copilot-billing-badge" id="copilotBillingBadge" hidden>AI Credits</span>
+              <span class="health-badge" id="copilotHealthBadge">--</span>
+            </div>
+          </div>
+          <div class="quota-value-row">
+            <div>
+              <span class="quota-big" id="copilotQuotaRemain">--</span>
+              <span class="quota-unit" id="copilotQuotaUnit"></span>
+            </div>
+            <span class="quota-used-text" id="copilotQuotaDetail">点击「实时刷新」拉取</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="copilotQuotaBar" style="width:0%"></div>
+          </div>
+          <div class="quota-foot copilot-quota-foot">
+            <span id="copilotQuotaBreakdown">纯本地读取（零后台轮询）</span>
+            <span id="copilotQuotaReset">--</span>
+          </div>
+        </article>
+
+        <article class="quota-card copilot-metric">
+          <div class="quota-head">
+            <h2 class="section-label"><span class="petal jade"></span>今日本地账本</h2>
+            <span class="health-badge" id="copilotTodayRunsBadge">0 次</span>
+          </div>
+          <div class="quota-value-row">
+            <div>
+              <span class="quota-big" id="copilotTodayAiCredits">0</span>
+              <span class="quota-unit">AIC</span>
+            </div>
+            <span class="quota-used-text" id="copilotTodayPremium">Premium 0</span>
+          </div>
+          <div class="quota-foot dsh-balance-detail">
+            <span id="copilotTodayTokens">今日暂无 Token 统计</span>
+            <div class="quota-foot recent-models" id="copilotRecentModels">暂无近期调用记录</div>
+          </div>
+        </article>
+      </section>
+
+      <section class="panel-card">
+        <div class="card-header">
+          <h2 class="card-title"><span class="petal"></span>Copilot 模型与执行配置</h2>
+          <span class="field-hint" id="copilotModelCountHint">读取本地缓存…</span>
+        </div>
+        <div class="field-grid">
+          <div class="field full">
+            <div class="field-label-row">
+              <label class="field-label" for="copilotModelSelect">模型（Model）</label>
+              <span class="field-hint" id="copilotModelMetaHint"></span>
+            </div>
+            <select class="select-box" id="copilotModelSelect" disabled></select>
+            <div class="copilot-pricing-card" id="copilotPricingCard">
+              <div class="copilot-pricing-head">
+                <span class="copilot-pricing-title" id="copilotPricingTitle">当前模型计费价格（每百万词元）</span>
+                <div class="copilot-pricing-badges">
+                  <span class="dsh-pricing-badge" id="copilotPricingPromoBadge" hidden></span>
+                  <span class="meta-pill" id="copilotPricingUnitBadge">1 AIC = $0.01</span>
+                </div>
+              </div>
+              <div class="copilot-pricing-grid" id="copilotPricingGrid"></div>
+              <div class="copilot-pricing-note" id="copilotPricingNote" hidden></div>
+              <div class="copilot-pricing-long" id="copilotPricingLongRow" hidden></div>
+              <div class="copilot-pricing-foot">
+                <span id="copilotPricingSource">来源：GitHub Copilot 官方定价</span>
+                <a class="copilot-pricing-link" id="copilotPricingDocsLink" href="https://docs.github.com/zh/copilot/reference/copilot-billing/models-and-pricing" target="_blank" rel="noopener noreferrer">官方定价文档 ↗</a>
+              </div>
+            </div>
+          </div>
+          <div class="field full" id="copilotEffortField">
+            <div class="field-label-row">
+              <span class="field-label" id="copilotEffortLabel">推理强度（Reasoning Effort）</span>
+              <span class="field-hint" id="copilotEffortHint"></span>
+            </div>
+            <div class="effort-bar copilot-effort-bar" id="copilotEffortBar" role="group" aria-labelledby="copilotEffortLabel"></div>
+            <div class="effort-desc" id="copilotEffortDesc">按所选模型声明的 supportedReasoningEfforts 自动启用或置灰。</div>
+          </div>
+          <div class="field">
+            <div class="field-label-row">
+              <label class="field-label" for="copilotTimeoutSelect">无输出静默超时</label>
+              <span class="field-hint">有输出重置，静默超限先探针核验再强杀</span>
+            </div>
+            <select class="select-box" id="copilotTimeoutSelect" disabled>
+              <option value="120">120 秒</option>
+              <option value="180">180 秒</option>
+              <option value="240">240 秒（推荐默认）</option>
+              <option value="300">300 秒</option>
+              <option value="600">600 秒</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="copilotMaxTotalTimeoutSelect">总时长兜底</label>
+            <select class="select-box" id="copilotMaxTotalTimeoutSelect" disabled>
+              <option value="600">600 秒</option>
+              <option value="900">900 秒</option>
+              <option value="1200">1200 秒</option>
+              <option value="1800">1800 秒（推荐默认）</option>
+              <option value="3600">3600 秒</option>
+            </select>
+          </div>
+          <div class="field full">
+            <span class="field-label" id="copilotModeLabel">权限模式</span>
+            <div class="effort-bar copilot-mode-bar" role="group" aria-labelledby="copilotModeLabel">
+              <button type="button" class="effort-pill" data-copilot-mode="read-only" aria-pressed="false" disabled>只读分析 <span>read-only</span></button>
+              <button type="button" class="effort-pill" data-copilot-mode="workspace-write" aria-pressed="false" disabled>工作区写入 <span>workspace-write</span></button>
             </div>
           </div>
         </div>

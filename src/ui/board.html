@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="fuling">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>协作看板 · 子代理</title>
+  <style>/* __INLINE_CSS__ */</style>
+</head>
+<body>
+  <main class="board-shell">
+    <header class="board-toolbar">
+      <div class="toolbar-heading">
+        <div class="toolbar-title-row">
+          <h1>协作看板</h1>
+          <span class="active-count-badge" id="activeCountBadge">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span class="active-count-text">0 个运行中</span>
+          </span>
+        </div>
+        <div class="scope-filter">
+          <div class="scope-switcher" role="group" aria-label="协作范围">
+            <button class="scope-pill is-active" type="button" data-scope="conversation" aria-pressed="true">当前对话</button>
+            <button class="scope-pill" type="button" data-scope="project" aria-pressed="false">按项目</button>
+            <button class="scope-pill" type="button" data-scope="all" aria-pressed="false">全部工作区</button>
+          </div>
+          <select id="scopeTargetSelect" aria-label="选择对话" hidden></select>
+        </div>
+      </div>
+
+      <div class="toolbar-actions">
+        <div class="theme-switcher" aria-label="主题">
+          <button class="theme-pill is-active" type="button" data-theme-choice="fuling" aria-pressed="true">风绫</button>
+          <button class="theme-pill" type="button" data-theme-choice="hanazuki" aria-pressed="false">花月</button>
+          <button class="theme-pill" type="button" data-theme-choice="ink" aria-pressed="false">墨月</button>
+        </div>
+        <div class="toolbar-buttons">
+          <button class="toolbar-btn" id="btnRefresh" type="button">
+            <svg class="toolbar-icon refresh-icon" viewBox="0 0 14 14" width="14" height="14" aria-hidden="true">
+              <path d="M11.75 4.25V1.5M11.75 4.25H9M11.18 9.75A5 5 0 1 1 12 5.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
+            </svg>
+            <span>刷新</span>
+          </button>
+          <button class="toolbar-btn is-danger" id="btnClearBoard" type="button">
+            <svg class="toolbar-icon" viewBox="0 0 14 14" width="14" height="14" aria-hidden="true">
+              <path d="M4.2 3.5h6.55a.75.75 0 0 1 .75.75v5.5a.75.75 0 0 1-.75.75H4.2L1.5 7l2.7-3.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
+              <path d="m7 5.25 2.5 3.5M9.5 5.25 7 8.75" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"></path>
+            </svg>
+            <span>清空看板</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="board-meta" id="boardMeta">
+        <span>等待同步</span>
+        <span aria-hidden="true">·</span>
+        <span>当前对话</span>
+      </div>
+    </header>
+
+    <div class="board-content-grid">
+      <div class="board-overview-col">
+        <section class="board-section members-section" aria-labelledby="membersHeading">
+          <div class="section-heading">
+            <h2 id="membersHeading">成员状态</h2>
+            <span class="section-summary" id="todayDoneSummary">今日完成 0 项</span>
+          </div>
+          <div class="members-grid" id="membersGrid">
+            <div class="empty-state compact">
+              <span class="empty-state-icon" aria-hidden="true">○</span>
+              <p>暂无成员运行记录</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="board-section graph-section" aria-labelledby="graphHeading">
+          <div class="section-heading graph-heading">
+            <h2 id="graphHeading">@提及 协作图</h2>
+            <div class="filter-hint">
+              <span id="graphFilterHint">全部协作关系</span>
+              <button class="clear-filter-btn" id="btnClearFilter" type="button" hidden>清除筛选</button>
+            </div>
+          </div>
+          <div class="graph-wrap" id="graphWrap">
+            <svg id="collabGraph" viewBox="0 0 380 156" role="group" aria-label="子代理协作关系图">
+              <defs>
+                <marker id="edgeArrow" viewBox="0 0 8 8" refX="9" refY="4" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                  <path d="M0 0L8 4L0 8Z" fill="var(--plum-400, var(--plum-500))"></path>
+                </marker>
+              </defs>
+            </svg>
+            <div class="graph-empty" id="graphEmpty">等待 @提及 记录</div>
+          </div>
+          <div class="priority-order" id="priorityOrder" role="group" aria-label="子代理优先顺位调整"></div>
+        </section>
+      </div>
+
+      <section class="board-section feed-section" aria-labelledby="feedHeading">
+        <div class="section-heading feed-heading">
+          <h2 id="feedHeading" tabindex="-1">协作消息流</h2>
+          <div class="feed-filters" role="group" aria-label="消息状态筛选">
+            <button class="feed-filter-pill is-active" type="button" data-feed-filter="all" aria-pressed="true">全部</button>
+            <button class="feed-filter-pill" type="button" data-feed-filter="running" aria-pressed="false">进行中</button>
+            <button class="feed-filter-pill" type="button" data-feed-filter="error" aria-pressed="false">异常</button>
+          </div>
+        </div>
+        <div class="messages-feed" id="messagesFeed">
+          <div class="empty-state">
+            <span class="empty-state-icon" aria-hidden="true">◇</span>
+            <p>暂时没有协作消息</p>
+            <span>子代理派发与回复会显示在这里</span>
+          </div>
+        </div>
+        <nav class="feed-pagination" id="feedPagination" aria-label="消息分页" hidden>
+          <button class="page-btn" id="btnPrevPage" type="button">上一页</button>
+          <span id="feedPageSummary" aria-live="polite"></span>
+          <button class="page-btn" id="btnNextPage" type="button">下一页</button>
+        </nav>
+      </section>
+    </div>
+  </main>
+
+  <dialog class="document-drawer" id="documentDrawer" aria-labelledby="documentTitle">
+    <div class="document-header">
+      <div class="document-identity">
+        <h2 id="documentTitle"></h2>
+        <p class="document-path" id="documentPath"></p>
+      </div>
+      <button class="toolbar-btn" id="btnCloseDocument" type="button" autofocus>关闭</button>
+    </div>
+    <div class="document-actions">
+      <button class="toolbar-btn" id="btnCopyDocument" type="button">复制全文</button>
+      <span id="documentStatus" role="status"></span>
+    </div>
+    <p class="document-limit" id="documentLimit" hidden>文档超过预览上限，抽屉仅显示服务端已读取的部分。</p>
+    <pre class="document-content" id="documentContent" tabindex="0" aria-label="文档正文"></pre>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script>/* __INLINE_JS__ */</script>
+</body>
+</html>

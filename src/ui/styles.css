@@ -834,21 +834,340 @@ html, body {
   background: linear-gradient(90deg, #CBB5E3, #EADCF6);
 }
 
-.dsh-metric .section-label {
-  margin: 0;
+/* ---------- Codex Reset Opportunity ---------- */
+.reset-opportunity-card {
+  gap: 10px;
+  padding: 12px 14px;
+  background:
+    linear-gradient(135deg, rgba(140, 120, 168, 0.04), transparent 48%),
+    var(--bg-card);
 }
 
-.dsh-metric .quota-big {
+.reset-opportunity-summary,
+.reset-opportunity-pills,
+.reset-global-heading,
+.reset-notice-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.reset-opportunity-summary {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.reset-opportunity-pills {
+  flex: 1 1 420px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.reset-opportunity-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 3px 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--bg-card-soft);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
   overflow-wrap: anywhere;
 }
 
-.dsh-metric .quota-foot {
+.reset-opportunity-pill.available {
+  background: var(--jade-100);
+  border-color: transparent;
+  color: var(--jade-600);
+}
+
+.reset-opportunity-pill.zero {
+  color: var(--text-muted);
+}
+
+.reset-opportunity-pill[hidden] {
+  display: none;
+}
+
+.reset-notice-toggle {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.reset-global-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid rgba(166, 113, 134, 0.24);
+  border-radius: var(--radius-md);
+  background: linear-gradient(120deg, var(--plum-100), var(--amber-100));
+  color: var(--plum-800);
+}
+
+.reset-global-banner[hidden],
+.weekly-waste-hint[hidden],
+.reset-notice-form[hidden],
+.reset-global-note[hidden] {
+  display: none;
+}
+
+.reset-global-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+}
+
+.reset-global-heading {
+  flex-wrap: wrap;
+}
+
+.reset-global-heading strong {
+  font-family: var(--font-serif);
+  font-size: 13px;
+}
+
+#codexGlobalResetClock,
+#codexGlobalResetCountdown {
+  font-variant-numeric: tabular-nums;
+}
+
+#codexGlobalResetClock {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.reset-global-note {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.reset-banner-clear {
+  flex: 0 0 auto;
+  background: rgba(255, 255, 255, 0.3);
+}
+
+.weekly-waste-hint {
+  padding: 8px 10px;
+  border-left: 3px solid var(--amber-600);
+  border-radius: 8px;
+  background: var(--amber-100);
+  color: var(--amber-600);
+  font-size: 12px;
+}
+
+.reset-notice-form {
+  display: grid;
+  grid-template-columns: minmax(180px, 0.8fr) minmax(220px, 1.2fr);
+  gap: 10px 12px;
+  padding-top: 2px;
+}
+
+.reset-notice-field {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.reset-notice-field input {
+  width: 100%;
+  min-height: 34px;
+  padding: 7px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 400;
+  outline: none;
+}
+
+.reset-notice-field input:focus {
+  border-color: var(--plum-500);
+  box-shadow: 0 0 0 3px var(--plum-50);
+}
+
+.reset-notice-note,
+.reset-notice-actions {
+  grid-column: 1 / -1;
+}
+
+.reset-notice-actions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+
+[data-theme="ink"] .reset-global-banner {
+  border-color: rgba(226, 161, 89, 0.24);
+  background: linear-gradient(120deg, rgba(121, 88, 153, 0.42), rgba(147, 94, 62, 0.3));
+  color: var(--text-primary);
+}
+
+[data-theme="ink"] .reset-banner-clear {
+  background: rgba(20, 16, 27, 0.2);
+}
+
+.dsh-metric .section-label,
+.copilot-metric .section-label {
+  margin: 0;
+}
+
+.dsh-metric .quota-big,
+.copilot-metric .quota-big {
+  overflow-wrap: anywhere;
+}
+
+.dsh-metric .quota-foot,
+.copilot-metric .quota-foot {
   flex-wrap: wrap;
   margin-top: auto;
 }
 
-.dsh-metric .quota-head {
+.dsh-metric .quota-head,
+.copilot-metric .quota-head {
   flex-wrap: wrap;
+}
+
+.copilot-billing-badge {
+  background: rgba(255, 245, 238, 0.14);
+  border-color: transparent;
+  color: #FFF4EC;
+}
+
+[data-theme="fuling"] .hero-plum .copilot-billing-badge {
+  background: var(--bg-card);
+  color: var(--plum-700);
+}
+
+.copilot-quota-foot {
+  align-items: flex-end;
+}
+
+.copilot-pricing-card {
+  margin-top: 2px;
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.copilot-pricing-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.copilot-pricing-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.copilot-pricing-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.copilot-pricing-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.copilot-price-cell {
+  padding: 7px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.copilot-price-label {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.copilot-price-val {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.copilot-price-val.na {
+  color: var(--text-muted);
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.copilot-price-orig {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
+.copilot-price-sub {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.copilot-pricing-note,
+.copilot-pricing-long {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.copilot-pricing-long {
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.copilot-pricing-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.copilot-pricing-link {
+  color: var(--plum-600);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.copilot-pricing-link:hover {
+  text-decoration: underline;
 }
 
 .dsh-balance-badges {
@@ -1018,7 +1337,8 @@ html, body {
 }
 
 .effort-pill:disabled,
-.dsh-effort-bar.is-disabled .effort-pill {
+.dsh-effort-bar.is-disabled .effort-pill,
+.copilot-effort-bar.is-disabled .effort-pill {
   background: var(--disabled-pill-bg);
   border-color: var(--disabled-pill-border);
   color: var(--disabled-pill-text);
@@ -1026,7 +1346,8 @@ html, body {
   cursor: not-allowed;
 }
 
-.dsh-effort-bar .effort-pill span {
+.dsh-effort-bar .effort-pill span,
+.copilot-effort-bar .effort-pill span {
   display: block;
   margin-top: 1px;
   font-size: 10px;
@@ -1034,18 +1355,21 @@ html, body {
   opacity: 0.82;
 }
 
-#dshEffortField.is-disabled .effort-desc {
+#dshEffortField.is-disabled .effort-desc,
+#copilotEffortField.is-disabled .effort-desc {
   opacity: 0.78;
 }
 
-.dsh-mode-bar .effort-pill span {
+.dsh-mode-bar .effort-pill span,
+.copilot-mode-bar .effort-pill span {
   display: block;
   font-size: 11px;
   font-weight: 500;
   overflow-wrap: anywhere;
 }
 
-#dshPanel :disabled:not(.effort-pill) {
+#dshPanel :disabled:not(.effort-pill),
+#copilotPanel :disabled:not(.effort-pill) {
   opacity: 0.56;
   cursor: not-allowed;
 }
@@ -1201,7 +1525,25 @@ html, body {
   .field-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+  .reset-notice-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .reset-notice-note,
+  .reset-notice-actions {
+    grid-column: auto;
+  }
+  .reset-global-banner {
+    align-items: flex-start;
+  }
+  .copilot-pricing-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   .quota-big {
     font-size: 32px;
+  }
+  .agent-tab {
+    font-size: 11.5px;
+    gap: 5px;
+    padding: 8px 4px;
   }
 }

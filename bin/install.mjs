@@ -4,10 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { readSettings, syncAgentsPriorityRule } from '../src/backend.mjs';
+import { resolveDefaultThemePatchUserDir, syncThemePatchCodexCard } from '../src/theme-patch-sync.mjs';
 
 const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const pluginId = 'antigravity-codex-dsh-desk';
-const LEGACY_PLUGIN_ID = 'codex-sol-desk';
+const pluginId = 'antigravity-agent-desk';
+const LEGACY_PLUGIN_IDS = ['antigravity-codex-dsh-desk', 'codex-sol-desk'];
 const pluginsDir = path.join(os.homedir(), '.gemini', 'config', 'plugins');
 const files = ['mcp_config.json', 'package.json', 'package-lock.json', 'README.md', 'LICENSE', 'plugin.json'];
 const directories = ['assets', 'bin', 'rules', 'scripts', 'skills', 'src', 'tests'];
@@ -20,16 +22,18 @@ const npmArgs = ['install', '--include=dev', '--no-audit', '--no-fund'];
 const buildScript = 'scripts/build-ui.mjs';
 
 function printHelp() {
-  console.log(`Antigravity-codex-dsh-desk 安装器
+  console.log(`Antigravity-agent-desk 安装器（Codex + DSH + GitHub Copilot CLI 三合一）
 
-用法  npx -y github:nianuo/Antigravity-codex-dsh-desk [选项]
+用法  node bin/install.mjs [选项]
 
-  --dir <路径>    指定目标目录，覆盖 ANTIGRAVITY_PLUGIN_DIR
-  --dry-run       预览操作步骤
-  --skip-npm      仅复制插件文件，跳过依赖安装和 UI 构建
-  --uninstall     卸载插件，保留 data/ 个人配置
-  --purge-data    配合 --uninstall 删除整个安装目录及个人配置
-  --help, -h      显示帮助
+  --dir <路径>              指定目标目录，覆盖 ANTIGRAVITY_PLUGIN_DIR
+  --theme-patch-user-dir    指定 theme-patch/user 目录以同步左下角 Codex 限额卡片
+  --skip-theme-patch        跳过同步 theme-patch 左下角 Codex 限额卡片
+  --dry-run                 预览操作步骤
+  --skip-npm                仅复制插件文件，跳过依赖安装和 UI 构建
+  --uninstall               卸载插件，保留 data/ 个人配置
+  --purge-data              配合 --uninstall 删除整个安装目录及个人配置
+  --help, -h                显示帮助
 
 默认目录  ${path.join(pluginsDir, pluginId)}
 重复执行安装命令即可升级，原有 data/ 会完整保留。`);
@@ -49,6 +53,15 @@ function parseArgs(args) {
         if (!options.dir?.trim() || options.dir.startsWith('-')) {
           throw new Error('--dir 需要指定目标路径。');
         }
+        break;
+      case '--theme-patch-user-dir':
+        options.themePatchUserDir = args[++i];
+        if (!options.themePatchUserDir?.trim() || options.themePatchUserDir.startsWith('-')) {
+          throw new Error('--theme-patch-user-dir 需要指定目标路径。');
+        }
+        break;
+      case '--skip-theme-patch':
+        options.skipThemePatch = true;
         break;
       case '--dry-run':
         options.dryRun = true;
@@ -146,6 +159,25 @@ function copyEntries(entries, staging) {
   }
 }
 
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function moveEntry(from, to) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      if (!isWindows || !['EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error;
+      if (attempt < 4) sleepSync(80 * (attempt + 1));
+    }
+  }
+  // Windows 下目录被宿主文件监听器短暂占用时，回退为复制 + 删除
+  fs.cpSync(from, to, { recursive: true, verbatimSymlinks: true });
+  fs.rmSync(from, { recursive: true, force: true });
+}
+
 function replaceEntries(entries, target, staging, backup) {
   const saved = [];
   const installed = [];
@@ -154,25 +186,67 @@ function replaceEntries(entries, target, staging, backup) {
       const destination = path.join(target, name);
       if (stat(destination)) {
         if (name === 'data') continue;
-        fs.renameSync(destination, path.join(backup, name));
+        moveEntry(destination, path.join(backup, name));
         saved.push(name);
       }
-      fs.renameSync(path.join(staging, name), destination);
+      moveEntry(path.join(staging, name), destination);
       installed.push(name);
     }
   } catch (error) {
-    for (const name of installed.reverse()) fs.renameSync(path.join(target, name), path.join(staging, name));
-    for (const name of saved.reverse()) fs.renameSync(path.join(backup, name), path.join(target, name));
+    for (const name of installed.reverse()) moveEntry(path.join(target, name), path.join(staging, name));
+    for (const name of saved.reverse()) moveEntry(path.join(backup, name), path.join(target, name));
     throw error;
   }
   return installed;
 }
 
+function resolveThemePatchTarget(options) {
+  if (options.skipThemePatch || process.env.ANTIGRAVITY_DESK_SKIP_THEME_PATCH === '1') return null;
+  if (options.themePatchUserDir) return path.resolve(options.themePatchUserDir);
+  if (options.dir || process.env.ANTIGRAVITY_PLUGIN_DIR) return null;
+  return resolveDefaultThemePatchUserDir();
+}
+
+function maybeSyncThemePatch(options, enabled) {
+  const themePatchUserDir = resolveThemePatchTarget(options);
+  if (!themePatchUserDir) return;
+  try {
+    const result = syncThemePatchCodexCard({
+      themePatchUserDir,
+      assetDir: path.join(pkgRoot, 'src', 'theme-patch'),
+      enabled,
+    });
+    if (result.status === 'synced') {
+      console.log(`已无损同步左下角 Codex 限额卡片到 ${themePatchUserDir}（theme-patch 将在数秒内自动热重载）。`);
+    } else if (result.status === 'removed') {
+      console.log(`已从 ${themePatchUserDir} 清理左下角 Codex 限额卡片标记块。`);
+    }
+  } catch (error) {
+    console.error(`警告：同步 theme-patch 左下角卡片失败（不影响主插件安装）：${error.message}`);
+  }
+}
+
+function resyncInstalledAgentPriority(target) {
+  const dataDir = path.join(target, 'data');
+  if (!stat(path.join(dataDir, 'settings.json'))?.isFile()) return;
+  try {
+    const settings = readSettings(dataDir);
+    if (Array.isArray(settings?.agentPriority) && settings.agentPriority.length > 0) {
+      syncAgentsPriorityRule(target, settings.agentPriority);
+    }
+  } catch (error) {
+    console.error(`警告：回写自定义子代理优先级规则失败：${error.message}`);
+  }
+}
+
 function findLegacyData(target) {
   const parent = path.dirname(target);
   if (path.relative(resolveOnDisk(pluginsDir), parent) || stat(path.join(target, 'data'))) return null;
-  const legacyData = path.join(parent, LEGACY_PLUGIN_ID, 'data');
-  return stat(legacyData)?.isDirectory() ? legacyData : null;
+  for (const legacyId of LEGACY_PLUGIN_IDS) {
+    const legacyData = path.join(parent, legacyId, 'data');
+    if (stat(legacyData)?.isDirectory()) return { id: legacyId, path: legacyData };
+  }
+  return null;
 }
 
 function install(target, inPlace, options) {
@@ -180,9 +254,9 @@ function install(target, inPlace, options) {
   // npm omits package-lock.json from packed sources. npm install recreates it when needed.
   const hasSourceLock = stat(path.join(pkgRoot, 'package-lock.json'))?.isFile();
   const entries = inPlace ? [] : [...files.filter((name) => hasSourceLock || name !== 'package-lock.json'), ...directories];
-  const plannedLegacyData = findLegacyData(target);
+  const plannedLegacy = findLegacyData(target);
 
-  console.log(`\nAntigravity-codex-dsh-desk v${version}\n目标目录  ${target}`);
+  console.log(`\nAntigravity-agent-desk v${version}\n目标目录  ${target}`);
   if (options.dryRun) console.log('预览模式');
   if (inPlace) console.log('目标是当前包目录，跳过文件复制。');
   if (!inPlace && options.dryRun) {
@@ -191,7 +265,7 @@ function install(target, inPlace, options) {
       console.log(`  ${verb} ${name}${directories.includes(name) ? '/' : ''}`);
     }
   }
-  if (options.dryRun && plannedLegacyData) console.log(`  将迁移旧版个人配置：${plannedLegacyData} → ${path.join(target, 'data')}`);
+  if (options.dryRun && plannedLegacy) console.log(`  将迁移旧版个人配置：${plannedLegacy.path} → ${path.join(target, 'data')}`);
   else if (options.dryRun && !inPlace) console.log('  保留 data/');
   if (options.skipNpm) {
     console.log('跳过依赖安装和 UI 构建。');
@@ -200,8 +274,8 @@ function install(target, inPlace, options) {
   }
   if (options.dryRun) return;
 
-  let migrated = false;
-  if (inPlace && !plannedLegacyData) {
+  let migratedFrom = null;
+  if (inPlace && !plannedLegacy) {
     if (!options.skipNpm) build(target);
     console.log('已处理当前包目录。');
   } else {
@@ -225,12 +299,14 @@ function install(target, inPlace, options) {
           entries.push(...generated);
           if (!hasSourceLock && stat(path.join(staging, 'package-lock.json'))) entries.push('package-lock.json');
         }
-        const legacyData = findLegacyData(target);
-        if (legacyData) {
-          fs.cpSync(legacyData, path.join(staging, 'data'), { recursive: true, verbatimSymlinks: true });
+        const legacy = findLegacyData(target);
+        if (legacy) {
+          fs.cpSync(legacy.path, path.join(staging, 'data'), { recursive: true, verbatimSymlinks: true });
           entries.unshift('data');
         }
-        migrated = replaceEntries(entries, target, staging, backup).includes('data');
+        if (replaceEntries(entries, target, staging, backup).includes('data') && legacy) {
+          migratedFrom = legacy.id;
+        }
         committed = true;
       } finally {
         if (committed || !stat(backup) || fs.readdirSync(backup).length === 0) {
@@ -243,7 +319,9 @@ function install(target, inPlace, options) {
       else console.log(upgrade ? '已完成无损升级，原有 data/ 个人配置已保留。' : '已完成全新安装。');
     });
   }
-  if (migrated) console.log(`已迁移旧版个人配置。确认设置和壁纸后，可手动移除旧目录 ${LEGACY_PLUGIN_ID}，避免侧边栏重复。`);
+  if (migratedFrom) console.log(`已迁移旧版个人配置。确认设置和壁纸后，可手动移除旧目录 ${migratedFrom}，避免侧边栏重复。`);
+  resyncInstalledAgentPriority(target);
+  maybeSyncThemePatch(options, true);
   console.log(`在 Antigravity 侧边栏打开「子代理控制台」。若应用已开启，重启应用或在 MCP Servers 设置中刷新 ${pluginId}_desk。`);
 }
 
@@ -277,7 +355,10 @@ function uninstall(target, inPlace, options) {
   };
 
   if (options.dryRun) remove();
-  else withTargetLock(target, remove);
+  else {
+    withTargetLock(target, remove);
+    maybeSyncThemePatch(options, false);
+  }
 }
 
 try {

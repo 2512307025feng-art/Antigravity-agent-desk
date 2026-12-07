@@ -21,7 +21,8 @@ param(
     [string]$SettingsPath = "",
     [string]$DshPath,
     [ValidateRange(0, 2147483647)]
-    [int]$MaxTotalTimeoutSec = 0
+    [int]$MaxTotalTimeoutSec = 0,
+    [string]$ConversationId = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -32,6 +33,195 @@ $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding = $utf8NoBom
 try { [Console]::OutputEncoding = $utf8NoBom } catch {}
 
+# ---- 活动采集：加载共享助手并准备本次运行上下文 ----
+$activityLoggerPath = Join-Path $PSScriptRoot "activity-logger.ps1"
+if (Test-Path -LiteralPath $activityLoggerPath -PathType Leaf) {
+    try { . $activityLoggerPath } catch {}
+}
+if (-not (Get-Command -Name New-DeskActivityRunId -ErrorAction SilentlyContinue)) {
+    function New-DeskActivityRunId { return [Guid]::NewGuid().ToString("N").Substring(0, 12) }
+    function Format-DeskActivitySummary { param([string]$Text = "", [int]$MaxLength = 120) return "" }
+}
+if (-not (Get-Command -Name Resolve-DeskConversationId -ErrorAction SilentlyContinue)) {
+    function Resolve-DeskConversationId { param([string]$ConversationId, [string]$PromptFile) return "" }
+}
+if (-not (Get-Command -Name Save-DeskRunDocument -ErrorAction SilentlyContinue)) {
+    function Save-DeskRunDocument { param([string]$DataDir, [string]$RunId, [string]$Kind, [string]$Content) return "" }
+}
+if (-not (Get-Command -Name Write-DeskActivityStart -ErrorAction SilentlyContinue)) {
+    function Write-DeskActivityStart {}
+}
+if (-not (Get-Command -Name Write-DeskActivityFinish -ErrorAction SilentlyContinue)) {
+    function Write-DeskActivityFinish {}
+}
+
+# Keep a basic supervisor available when this launcher is copied on its own.
+$livenessMonitorPath = Join-Path $PSScriptRoot "liveness-monitor.ps1"
+if (Test-Path -LiteralPath $livenessMonitorPath -PathType Leaf) { . $livenessMonitorPath }
+$hasLivenessMonitor = [bool](Get-Command Invoke-DeskProcessMonitor -ErrorAction SilentlyContinue)
+if (-not $hasLivenessMonitor) {
+    function Stop-DeskProcessTree {
+        param([System.Diagnostics.Process]$Process)
+        $taskkillOk = $false
+        $exited = $false
+        try {
+            if (-not $Process.HasExited) {
+                try {
+                    & taskkill.exe /T /F /PID $Process.Id 2>&1 | Out-Null
+                    $taskkillOk = $LASTEXITCODE -eq 0
+                } catch {}
+                if (-not $Process.HasExited) { $Process.Kill() }
+            }
+            $exited = $Process.WaitForExit(1000)
+        } catch {
+            try { $exited = $Process.HasExited } catch {}
+        }
+        return @{ killOk = $exited; detail = "taskkill_ok=$taskkillOk, root_exited=$exited" }
+    }
+
+    function Invoke-DeskProcessMonitor {
+        param(
+            [System.Diagnostics.Process]$Process,
+            [int]$IdleTimeoutSec,
+            [int]$MaxTotalTimeoutSec,
+            [System.Diagnostics.Stopwatch]$TotalSw,
+            [byte[]]$PromptBytes,
+            [System.Text.StringBuilder]$Stdout,
+            [System.Text.StringBuilder]$Stderr,
+            [System.Text.StringBuilder]$OutputText
+        )
+        $drainGrace = 5000
+        $drainOverride = 0
+        if ([int]::TryParse($env:ANTIGRAVITY_DESK_DRAIN_GRACE_MS, [ref]$drainOverride)) {
+            $drainGrace = [Math]::Max(0, $drainOverride)
+        }
+        $streams = @(
+            @{ reader = $Process.StandardOutput; console = [Console]::Out; text = $Stdout; full = $OutputText; buffer = [char[]]::new(4096) }
+            @{ reader = $Process.StandardError; console = [Console]::Error; text = $Stderr; buffer = [char[]]::new(4096) }
+        )
+        foreach ($stream in $streams) { $stream.read = $stream.reader.ReadAsync($stream.buffer, 0, $stream.buffer.Length) }
+        $stdin = $Process.StandardInput.BaseStream
+        $write = if ($null -ne $PromptBytes) { $stdin.WriteAsync($PromptBytes, 0, $PromptBytes.Length) }
+        if (-not $write) { $stdin.Close() }
+        $lastOutput = ""
+        $lastOutputElapsed = 0.0
+        $exitElapsed = $null
+        while ($true) {
+            for ($pass = 0; $pass -lt 64; $pass++) {
+                $ready = $false
+                foreach ($stream in $streams) {
+                    if ($null -eq $stream.read -or -not $stream.read.IsCompleted) { continue }
+                    $ready = $true
+                    try { $n = $stream.read.GetAwaiter().GetResult() }
+                    catch { $stream.read = $null; continue }
+                    if ($n -eq 0) { $stream.read = $null; continue }
+                    $lastOutputElapsed = $TotalSw.Elapsed.TotalSeconds
+                    $lastOutput = [datetime]::UtcNow.ToString("o")
+                    $chunk = [string]::new($stream.buffer, 0, $n)
+                    if ($stream.text.Length -lt 256KB) {
+                        [void]$stream.text.Append($chunk, 0, [Math]::Min($n, 256KB - $stream.text.Length))
+                    }
+                    if ($null -ne $stream.full) { [void]$stream.full.Append($chunk) }
+                    try { $stream.console.Write($chunk) } catch {}
+                    $stream.read = $stream.reader.ReadAsync($stream.buffer, 0, $stream.buffer.Length)
+                }
+                if (-not $ready) { break }
+            }
+            $elapsed = $TotalSw.Elapsed.TotalSeconds
+            if ($Process.HasExited) {
+                if ($null -eq $exitElapsed) { $exitElapsed = $elapsed }
+                if ($null -eq $streams[0].read -and $null -eq $streams[1].read) {
+                    return @{ exitCode = $Process.ExitCode; lastOutputAt = $lastOutput }
+                }
+                if (($elapsed - $exitElapsed) * 1000 -ge $drainGrace) {
+                    return @{ exitCode = $Process.ExitCode; lastOutputAt = $lastOutput; detail = "pipe_drain_expired" }
+                }
+            } else {
+                $reason = if ($elapsed -ge $MaxTotalTimeoutSec) { "total_timeout" }
+                    elseif ($elapsed - $lastOutputElapsed -ge $IdleTimeoutSec) { "idle_timeout" }
+                if ($reason) {
+                    if ($Process.HasExited) { continue }
+                    $stopped = Stop-DeskProcessTree -Process $Process
+                    return @{ exitCode = 124; timeoutReason = $reason; killOk = $stopped.killOk; detail = $stopped.detail; lastOutputAt = $lastOutput }
+                }
+            }
+            if ($write -and $write.IsCompleted) {
+                try { $stdin.Close() } catch {}
+                $write = $null
+            }
+            Start-Sleep -Milliseconds 25
+        }
+    }
+}
+
+$activityStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+$activityRunId = New-DeskActivityRunId
+$activityFinishWritten = $false
+$activityAllowOutputFileArchive = $false
+$monitorResult = @{}
+$activityPid = $null
+$activityDataDir = ""
+try { $activityDataDir = Split-Path -Parent ([System.IO.Path]::GetFullPath($SettingsPath)) } catch {}
+if ([string]::IsNullOrWhiteSpace($activityDataDir)) {
+    $activityDataDir = Join-Path (Split-Path -Parent $PSScriptRoot) "data"
+}
+$activityWorkDir = $WorkDir
+try { $activityWorkDir = [System.IO.Path]::GetFullPath($WorkDir) } catch {}
+$activityConversationId = Resolve-DeskConversationId -ConversationId $ConversationId -PromptFile $PromptFile
+$activityPromptFile = ""
+$activityPromptSummary = ""
+try {
+    if (-not [string]::IsNullOrWhiteSpace($PromptFile)) {
+        $earlyPromptPath = [System.IO.Path]::GetFullPath((Resolve-Path -LiteralPath $PromptFile).ProviderPath)
+        if (Test-Path -LiteralPath $earlyPromptPath -PathType Leaf) {
+            $activityPromptFile = $earlyPromptPath
+            $activityPromptSummary = Format-DeskActivitySummary -Text ([System.IO.File]::ReadAllText($earlyPromptPath, $utf8NoBom)) -MaxLength 120
+        }
+    } elseif (-not [string]::IsNullOrWhiteSpace($Prompt)) {
+        $activityPromptFile = Save-DeskRunDocument -DataDir $activityDataDir -RunId $activityRunId -Kind "prompt" -Content $Prompt
+        $activityPromptSummary = Format-DeskActivitySummary -Text $Prompt -MaxLength 120
+    }
+} catch {}
+
+function Write-DeskActivityFinishEvent {
+    param(
+        [string]$Status,
+        [int]$ExitCode,
+        [string]$OutputSummary = "",
+        [string]$Stdout = "",
+        [string]$Stderr = "",
+        [object]$Usage = $null
+    )
+    if ($script:activityFinishWritten) { return }
+    $script:activityFinishWritten = $true
+    try {
+        $requestedOutputFile = $script:OutputFile
+        if ($script:resolvedOutputFile) { $requestedOutputFile = $script:resolvedOutputFile }
+        $event = @{
+            runId = $script:activityRunId
+            agent = "dsh"
+            from = "主控"
+            to = "DSH"
+            model = $script:activityModel
+            mode = $script:activityMode
+            workDir = $script:activityWorkDir
+            pid = $script:activityPid
+            conversationId = $script:activityConversationId
+            promptSummary = $script:activityPromptSummary
+            status = $Status
+            exitCode = $ExitCode
+            durationMs = [long]$script:activityStopwatch.ElapsedMilliseconds
+            outputSummary = $OutputSummary
+        }
+        if ($script:activityPromptFile) { $event["promptFile"] = $script:activityPromptFile }
+        if ($null -ne $Usage) { $event["usage"] = $Usage }
+        Write-DeskActivityFinish -DataDir $script:activityDataDir -Event $event -OutputFile $requestedOutputFile `
+            -Stdout $Stdout -Stderr $Stderr -AllowOutputFileArchive $script:activityAllowOutputFileArchive `
+            -TimeoutReason $script:monitorResult.timeoutReason -KillOk $script:monitorResult.killOk `
+            -LastOutputAt $script:monitorResult.lastOutputAt -LivenessDetail $script:monitorResult.detail
+    } catch {}
+}
+
 $desk = $null
 if ($SettingsPath -and (Test-Path -LiteralPath $SettingsPath -PathType Leaf)) {
     try {
@@ -40,14 +230,19 @@ if ($SettingsPath -and (Test-Path -LiteralPath $SettingsPath -PathType Leaf)) {
         Write-Warning "读取子代理控制台配置失败，使用默认参数。"
     }
 }
-if ($desk.enabled -is [bool] -and -not $desk.enabled) {
-    [Console]::Error.WriteLine("DSH（DeepSeek / Qwen）子代理已在子代理控制台中关闭（dsh.enabled=false）。")
-    exit 42
-}
 
 $effectiveProvider = if ($PSBoundParameters.ContainsKey("Provider")) { $Provider } elseif ($desk.provider -is [string] -and $desk.provider.Trim()) { $desk.provider } else { "deepseek-official" }
 $effectiveModel = if ($PSBoundParameters.ContainsKey("Model")) { $Model } elseif ($desk.model -is [string] -and $desk.model.Trim()) { $desk.model } else { "deepseek-flash" }
 $effectiveMode = if ($Mode) { $Mode.ToLowerInvariant() } elseif ($desk.mode -cin @("read-only", "workspace-write")) { $desk.mode } else { "workspace-write" }
+$activityModel = [string]$effectiveModel
+$activityMode = ([string]$effectiveMode).ToLowerInvariant()
+
+if ($desk.enabled -is [bool] -and -not $desk.enabled) {
+    $activityDisabledMessage = "DSH（DeepSeek / Qwen）子代理已在子代理控制台中关闭（dsh.enabled=false）。"
+    [Console]::Error.WriteLine($activityDisabledMessage)
+    Write-DeskActivityFinishEvent -Status "disabled" -ExitCode 42 -OutputSummary (Format-DeskActivitySummary -Text $activityDisabledMessage -MaxLength 160) -Stderr $activityDisabledMessage
+    exit 42
+}
 $effectiveTimeout = 240
 if ($TimeoutSec) {
     $effectiveTimeout = $TimeoutSec
@@ -62,7 +257,6 @@ if ($MaxTotalTimeoutSec) {
     $desk.maxTotalTimeoutSec -ge 60 -and $desk.maxTotalTimeoutSec -le 7200 -and $desk.maxTotalTimeoutSec -eq [Math]::Truncate($desk.maxTotalTimeoutSec)) {
     $effectiveTotalTimeout = $desk.maxTotalTimeoutSec
 }
-$effectiveTotalTimeout = [Math]::Max($effectiveTotalTimeout, $effectiveTimeout)
 if (-not $effectiveProvider.Trim() -or -not $effectiveModel.Trim()) {
     throw "DSH 渠道和模型必须为非空字符串。"
 }
@@ -148,7 +342,9 @@ function Find-DshCli {
 
 if ([string]::IsNullOrWhiteSpace($DshPath)) { $DshPath = Find-DshCli }
 if (-not $DshPath -or -not (Test-Path -LiteralPath $DshPath -PathType Leaf -ErrorAction SilentlyContinue)) {
-    [Console]::Error.WriteLine("未找到 DSH CLI。请通过 -DshPath 或 DSH_CLI_PATH 指定路径，或安装 DeepSeek Harness。")
+    $activityMissingMessage = "未找到 DSH CLI。请通过 -DshPath 或 DSH_CLI_PATH 指定路径，或安装 DeepSeek Harness。"
+    [Console]::Error.WriteLine($activityMissingMessage)
+    Write-DeskActivityFinishEvent -Status "failed" -ExitCode 127 -OutputSummary (Format-DeskActivitySummary -Text $activityMissingMessage -MaxLength 160) -Stderr $activityMissingMessage
     exit 127
 }
 $resolvedDshPath = (Resolve-Path -LiteralPath $DshPath).ProviderPath
@@ -156,12 +352,14 @@ $resolvedWorkDir = (Resolve-Path -LiteralPath $WorkDir).ProviderPath
 if (-not (Test-Path -LiteralPath $resolvedWorkDir -PathType Container)) {
     throw "工作目录不存在：$resolvedWorkDir"
 }
+$activityWorkDir = $resolvedWorkDir
 $promptText = if ($PSCmdlet.ParameterSetName -eq "File") {
     [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $PromptFile).ProviderPath, $utf8NoBom)
 } else { $Prompt }
 if ([string]::IsNullOrWhiteSpace($promptText)) {
     throw "任务内容不能为空。"
 }
+$activityPromptSummary = Format-DeskActivitySummary -Text $promptText -MaxLength 120
 
 $dshHomePath = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path ([Environment]::GetFolderPath("UserProfile")) ".dsh" }
 $desktopPatch = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $dshHomePath "profiles\desktop\cordis.patch.yml"))
@@ -274,87 +472,136 @@ if (Test-Path -LiteralPath $credFile -PathType Leaf) {
 
 $proc = [System.Diagnostics.Process]::new()
 $proc.StartInfo = $psi
+
+$activityErrorMessage = ""
+$activityStdout = [System.Text.StringBuilder]::new()
+$activityStderr = [System.Text.StringBuilder]::new()
+
 $started = $false
 $timedOut = $false
+$exitCode = $null
 try {
     Write-Utf8File $overlayPath (($overlayItems -join [Environment]::NewLine) + [Environment]::NewLine)
     $started = $proc.Start()
     if (-not $started) { throw "无法启动 DSH CLI。" }
-    $totalSw = [System.Diagnostics.Stopwatch]::StartNew()
-    $idleSw = [System.Diagnostics.Stopwatch]::StartNew()
-    $stdout = $proc.StandardOutput
-    $stderr = $proc.StandardError
-    $outBuffer = New-Object char[] 4096
-    $errBuffer = New-Object char[] 4096
-    $outRead = $stdout.ReadAsync($outBuffer, 0, $outBuffer.Length)
-    $errRead = $stderr.ReadAsync($errBuffer, 0, $errBuffer.Length)
-    $stdin = $proc.StandardInput.BaseStream
-    $promptBytes = $utf8NoBom.GetBytes($promptText)
-    $write = $stdin.WriteAsync($promptBytes, 0, $promptBytes.Length)
-    $inputClosed = $false
-    $outText = if ($resolvedOutputFile) { [System.Text.StringBuilder]::new() }
 
-    while ($true) {
-        if ($null -ne $outRead -and $outRead.IsCompleted) {
-            $n = $outRead.GetAwaiter().GetResult()
-            if ($n -gt 0) {
-                $chunk = [string]::new($outBuffer, 0, $n)
-                [Console]::Out.Write($chunk)
-                $idleSw.Restart()
-                if ($null -ne $outText) { [void]$outText.Append($chunk) }
-                $outRead = $stdout.ReadAsync($outBuffer, 0, $outBuffer.Length)
-            } else {
-                $outRead = $null
+    $activityPid = [int]$proc.Id
+    $activityStopwatch.Restart()
+    $processStartedAt = ""
+    $processStartUtc = [datetime]::MinValue
+    try {
+        $processStartUtc = $proc.StartTime.ToUniversalTime()
+        $processStartedAt = $processStartUtc.ToString("o")
+    } catch {}
+    $activityStartEvent = @{
+        runId = $activityRunId
+        agent = "dsh"
+        from = "主控"
+        to = "DSH"
+        model = $effectiveModel
+        mode = $activityMode
+        workDir = $resolvedWorkDir
+        pid = $activityPid
+        conversationId = $activityConversationId
+        promptSummary = $activityPromptSummary
+        status = "running"
+    }
+    if ($activityPromptFile) { $activityStartEvent["promptFile"] = $activityPromptFile }
+    Write-DeskActivityStart -DataDir $activityDataDir -Event $activityStartEvent -IdleTimeoutSec $effectiveTimeout `
+        -MaxTotalTimeoutSec $effectiveTotalTimeout -ProcessStartedAt $processStartedAt
+
+    $monitorArgs = @{
+        Process = $proc
+        IdleTimeoutSec = $effectiveTimeout
+        MaxTotalTimeoutSec = $effectiveTotalTimeout
+        TotalSw = $activityStopwatch
+        Stdout = $activityStdout
+        Stderr = $activityStderr
+    }
+    $monitorArgs.PromptBytes = $utf8NoBom.GetBytes($promptText)
+    if ($resolvedOutputFile) { $monitorArgs.OutputText = [System.Text.StringBuilder]::new() }
+    if ($hasLivenessMonitor) {
+        $monitorArgs.Agent = "dsh"
+        $monitorArgs.SessionId = $SessionId
+        $monitorArgs.StartTimeUtc = $processStartUtc
+        if (Get-Command Write-DeskActivityHeartbeat -ErrorAction SilentlyContinue) {
+            $monitorArgs.OnHeartbeat = {
+                param($state, $detail, $lastOutput)
+                Write-DeskActivityHeartbeat -DataDir $activityDataDir -RunId $activityRunId -Agent "dsh" `
+                    -WorkDir $resolvedWorkDir -ConversationId $activityConversationId -PidValue $activityPid `
+                    -LivenessState $state -LivenessDetail $detail -LastOutputAt $lastOutput
             }
         }
-        if ($null -ne $errRead -and $errRead.IsCompleted) {
-            $n = $errRead.GetAwaiter().GetResult()
-            if ($n -gt 0) {
-                [Console]::Error.Write([string]::new($errBuffer, 0, $n))
-                $idleSw.Restart()
-                $errRead = $stderr.ReadAsync($errBuffer, 0, $errBuffer.Length)
-            } else {
-                $errRead = $null
-            }
+    }
+    $monitorResult = Invoke-DeskProcessMonitor @monitorArgs
+    $exitCode = $monitorResult.exitCode
+    $timedOut = [bool]$monitorResult.timeoutReason
+    if ($timedOut) {
+        $activityErrorMessage = switch ($monitorResult.timeoutReason) {
+            "total_timeout" { "DSH 触发总时长兜底超时（上限 $($effectiveTotalTimeout)s）。" }
+            "idle_grace_exhausted" { "DSH 触发无输出静默超时（静默宽限已用尽，静默阈值 $($effectiveTimeout)s）。" }
+            default { "DSH 触发无输出静默超时（静默阈值 $($effectiveTimeout)s）。" }
         }
-        if (-not $inputClosed -and $write.IsCompleted) {
-            $stdin.Close()
-            $inputClosed = $true
-        }
-
-        if ($idleSw.Elapsed.TotalSeconds -ge $effectiveTimeout) {
-            $timedOut = $true
-            $elapsed = '{0:F1}' -f $totalSw.Elapsed.TotalSeconds
-            [Console]::Error.WriteLine("DSH 触发无输出静默超时（阈值 $($effectiveTimeout)s，已运行 $($elapsed)s），正在终止进程树。")
-            exit 124
-        }
-        if ($totalSw.Elapsed.TotalSeconds -ge $effectiveTotalTimeout) {
-            $timedOut = $true
-            [Console]::Error.WriteLine("DSH 触发总时长兜底超时（上限 $($effectiveTotalTimeout)s），正在终止进程树。")
-            exit 124
-        }
-        if ($proc.HasExited -and $null -eq $outRead -and $null -eq $errRead -and $inputClosed) {
-            break
-        }
-        if (-not (($null -ne $outRead -and $outRead.IsCompleted) -or
-                ($null -ne $errRead -and $errRead.IsCompleted) -or
-                (-not $inputClosed -and $write.IsCompleted))) {
-            Start-Sleep -Milliseconds 50
-        }
+        try { [Console]::Error.WriteLine($activityErrorMessage) } catch {}
     }
 
-    $exitCode = $proc.ExitCode
-    if ($resolvedOutputFile) {
-        [void][System.IO.Directory]::CreateDirectory((Split-Path -Parent $resolvedOutputFile))
-        Write-Utf8File $resolvedOutputFile ($outText.ToString())
+    if ($resolvedOutputFile -and ($exitCode -eq 0 -or $monitorArgs.OutputText.Length -gt 0)) {
+        try {
+            [void][System.IO.Directory]::CreateDirectory((Split-Path -Parent $resolvedOutputFile))
+            Write-Utf8File $resolvedOutputFile $monitorArgs.OutputText.ToString()
+            $activityAllowOutputFileArchive = $true
+        } catch {
+            if (-not $timedOut) { throw }
+            try { [Console]::Error.WriteLine($_.Exception.Message) } catch {}
+        }
     }
-    if ($exitCode -eq 0) { [void]$write.GetAwaiter().GetResult() }
     exit $exitCode
+} catch {
+    $activityErrorMessage = $_.Exception.Message
+    $exitCode = 1
+    throw
 } finally {
-    if ($started -and ($timedOut -or -not $proc.HasExited)) {
-        try { & taskkill.exe /T /F /PID $proc.Id 2>&1 | Out-Null } catch {}
-        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+    if ($started -and -not $timedOut -and -not $proc.HasExited) {
+        $stopped = Stop-DeskProcessTree -Process $proc
+        $monitorResult.killOk = $stopped.killOk
+        $monitorResult.detail = $stopped.detail
     }
+    # 进程清理后只写一次 finish 事件。
+    $activityFinalExit = if ($timedOut) { 124 } elseif ($null -ne $exitCode) { [int]$exitCode } else { 1 }
+    $activityFinalStatus = if ($timedOut) { "timeout" } elseif ($activityFinalExit -eq 0) { "done" } else { "failed" }
+    $activityOutText = $activityStdout.ToString()
+    $activityErrorText = $activityStderr.ToString()
+    if ($activityErrorMessage) {
+        $activityErrorText = ($activityErrorText, $activityErrorMessage -ne "") -join [System.Environment]::NewLine
+    }
+    if ($timedOut) {
+        $activityOutSummary = Format-DeskActivitySummary -Text $activityErrorMessage -MaxLength 160
+    } else {
+        $activityOutSummary = ""
+        if ($activityFinalExit -ne 0) {
+            foreach ($activityErrLine in ($activityErrorText -split "`r?`n")) {
+                if (-not [string]::IsNullOrWhiteSpace($activityErrLine)) {
+                    $activityOutSummary = Format-DeskActivitySummary -Text $activityErrLine -MaxLength 160
+                    break
+                }
+            }
+        }
+        $activityStdoutSummary = Format-DeskActivitySummary -Text $activityOutText -MaxLength 160
+        if (-not [string]::IsNullOrWhiteSpace($activityOutSummary) -and -not [string]::IsNullOrWhiteSpace($activityStdoutSummary)) {
+            $activityOutSummary = Format-DeskActivitySummary -Text ($activityOutSummary + " " + $activityStdoutSummary) -MaxLength 160
+        } elseif ([string]::IsNullOrWhiteSpace($activityOutSummary)) {
+            $activityOutSummary = $activityStdoutSummary
+        }
+        if ([string]::IsNullOrWhiteSpace($activityOutSummary)) {
+            $activityOutSummary = switch ($activityFinalStatus) {
+                "done" { "任务已完成" }
+                default { "任务执行失败" }
+            }
+        }
+    }
+
+    Write-DeskActivityFinishEvent -Status $activityFinalStatus -ExitCode $activityFinalExit -OutputSummary $activityOutSummary -Stdout $activityOutText -Stderr $activityErrorText
+
     $proc.Dispose()
     if (Test-Path -LiteralPath $overlayPath -PathType Leaf) {
         Remove-Item -LiteralPath $overlayPath -Force

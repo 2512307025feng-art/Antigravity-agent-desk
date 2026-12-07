@@ -1,26 +1,24 @@
-# Antigravity-codex-dsh-desk
+# Antigravity-agent-desk
 
-子代理控制台的插件 ID 为 `antigravity-codex-dsh-desk`。[GitHub 仓库](https://github.com/nianuo/Antigravity-codex-dsh-desk)
+基于开源项目 `Antigravity-codex-dsh-desk`（MIT 协议）改造的三合一 Antigravity 子代理控制台插件，统一管理 **Codex**、**DSH（DeepSeek / Qwen）** 与 **GitHub Copilot CLI**。
 
-## 效果预览
-
-| Codex (GPT) 面板 | DeepSeek Harness 面板 |
-| :---: | :---: |
-| ![Codex (GPT) 面板预览](docs/preview-codex.png) | ![DeepSeek Harness 面板预览](docs/preview-dsh.png) |
+插件 ID 为 `antigravity-agent-desk`（独立于原版 `antigravity-codex-dsh-desk`，避免被上游 `npx` 升级覆盖）。
 
 ## 安装与更新
 
-准备 Node.js 22 或以上版本及支持 MCP Apps 的 Antigravity。运行代理脚本还需要 PowerShell，以及对应的 Codex CLI 或 DeepSeek Harness。
+准备 Node.js 22 或以上版本、PowerShell 及支持 MCP Apps 的 Antigravity，以及本机对应的 Codex CLI、DeepSeek Harness 或 GitHub Copilot CLI。
 
-### 方式一：npx 一键安装 / 无损升级（推荐）
+### 本地仓库一键安装 / 无损升级
 
-```sh
-npx -y github:nianuo/Antigravity-codex-dsh-desk
+在仓库根目录执行：
+
+```powershell
+node .\bin\install.mjs
 ```
 
-命令默认安装到 `~/.gemini/config/plugins/antigravity-codex-dsh-desk`，自动安装依赖并构建界面。更新时重复执行同一命令，原有 `data/` 里的个人设置、自定义壁纸和构图坐标会完整保留。
+命令默认安装到 `~/.gemini/config/plugins/antigravity-agent-desk`，自动安装依赖并构建界面。重复执行即可无损升级，原有 `data/` 里的个人设置、用量账本、模型缓存、自定义壁纸和构图坐标会完整保留。
 
-从旧版升级时，如果默认安装位置下的新目录还没有 `data/`，安装器会复制同级 `codex-sol-desk/data/` 的全部内容。`--dry-run` 可预览迁移计划。确认新控制台中的设置和壁纸后，可以手动移除旧目录 `codex-sol-desk`，避免侧边栏显示重复入口。
+如果同级目录存在旧版 `antigravity-codex-dsh-desk/data` 或 `codex-sol-desk/data` 且新目录尚无 `data/`，安装器会自动复制迁移。
 
 | 参数 | 作用 |
 | --- | --- |
@@ -31,69 +29,73 @@ npx -y github:nianuo/Antigravity-codex-dsh-desk
 | `--uninstall --purge-data` | 连同 `data/` 一起删除安装目录。 |
 | `--help` 或 `-h` | 查看命令行帮助。 |
 
-```sh
-npx -y github:nianuo/Antigravity-codex-dsh-desk --dry-run --dir "./插件目录"
-npx -y github:nianuo/Antigravity-codex-dsh-desk --uninstall
-```
-
-PowerShell 如果拦截 `npx.ps1`，可使用 `npx.cmd` 执行相同参数。
-
-### 方式二：手动 Git 克隆安装
-
-```powershell
-$checkout = Join-Path $HOME '.gemini/config/plugins/antigravity-codex-dsh-desk'
-New-Item -ItemType Directory -Force -Path (Split-Path -Parent $checkout) | Out-Null
-git clone https://github.com/nianuo/Antigravity-codex-dsh-desk.git $checkout
-Set-Location $checkout
-npm.cmd install --include=dev --no-audit --no-fund
-node scripts/build-ui.mjs
-```
-
-在 macOS 或 Linux 上用 `npm` 替换 `npm.cmd`。
-
-安装后，在 Antigravity 中启用插件，从侧栏打开「子代理控制台」，也可以调用 `open_agent_desk`。如果 Antigravity 已开启，重启应用或在 MCP Servers 设置中刷新 `antigravity-codex-dsh-desk_desk`。MCP 入口定义见 [mcp_config.json](mcp_config.json)。
+安装后，在 Antigravity 中启用插件，从侧栏打开「子代理控制台」，或调用 `open_agent_desk`；需要查看实时协作状态时调用 `open_collab_board`。若 Antigravity 已开启，重启应用或在 MCP Servers 设置中刷新 `antigravity-agent-desk_desk`。
 
 ## 核心特性
 
-在面板里管理 Codex 和 DSH（DeepSeek Harness）子代理，并查看 Codex 5 小时与一周额度、DeepSeek 余额和当日用量。
+- **三代理自动探测**：自动探测本机 Codex、DSH 与 GitHub Copilot CLI，支持单代理、双代理和三代理环境。首次初始化仅启用已安装的代理，已有 `data/settings.json` 时沿用用户设置。
+- **Codex 控制与 Windows 兼容优化**：管理 Codex 开关、模型、推理强度、极速推理（`service_tier="priority"`）、禁用 `node_repl` 与双超时，并同步全局 `config.toml`；后端优先探测原生 `codex.exe` 并兼容 `.cmd`，避免 Windows 下 `spawn EINVAL`。
+- **DSH（DeepSeek / Qwen）控制**：支持官方与第三方兼容渠道模型探测、动态推理档位、实时余额刷新（失败回退本地账本）及北京时间峰谷价倒计时。
+- **GitHub Copilot CLI 集成**：
+  - 集成 `copilot.exe --headless --stdio` 原生 LSP 风格 JSON-RPC（`auth.getStatus`、`account.getQuota`、`models.list`），带超时、进程树清理与 15s 刷新冷却；
+  - 默认打开面板**纯本地离线读取** `data/copilot-models-cache.json` 与 `data/copilot-usage.json`（零后台轮询），仅手动点击「实时刷新」时触发 RPC；
+  - 面板按 vendor 分组展示模型，根据 `supportedReasoningEfforts` 动态启用/置灰推理强度胶囊，展示无限额/百分比/AI Credits 额度快照及本地账本今日消耗；
+  - 调度脚本 `scripts/run-copilot-agent.ps1` 自动附带 `--usage-output-file`，执行结束后将 `totalNanoAiu`（`10^9 nano AIU = 1 AI credit`）、`totalPremiumRequestCost` 与 Token 统计聚合写入 `data/copilot-usage.json`。
+- **协作看板（第二 MCP App 视图）**：`open_collab_board` 加载 `ui://antigravity-agent-desk/board.html`，仅注册 `aux_pane` 副窗口入口，标题「协作看板」，不改动原「子代理控制台」（`open_agent_desk`）。
+  - 支持工作区筛选，展示主控与三代理共 4 名成员的实时状态卡与运行计时；
+  - 原生 SVG 绘制 `@提及` 协作关系图，群聊式展示任务派发与回报消息流；
+  - 僵尸进程自动校准（PID 失活或超时自动标记为已终止），`runId` 白名单校验的一键终止（`desk_stop_run`）与清空看板；
+  - 纯本地读取 `data/activity.jsonl`，零外部依赖、零网络轮询、零模型 Token 消耗。
+- **三套主题与自定义横幅**：完整沿用「风绫 / 花月 / 墨月」三套主题与可拖拽缩放横幅，零外部 CDN 依赖。
+- **双保险超时与进程树清理**：三个脚本统一规范——开关关闭返回 `42`，未找到 CLI 返回 `127`，静默超时或总时长超限通过 `taskkill /T /F` 终止进程树并返回 `124`。
 
-- **单代理自动探测**在打开控制台时检测本机 CLI。首次打开且仅安装其中一个 CLI 时，控制台会启用已安装的代理并保存开关设置，缺失的 CLI 会在对应页签显示提示。仅安装 DSH 时，控制台默认打开 DSH 页签。已有设置文件时沿用保存的开关。
-- **双代理控制**可独立启停 Codex 与 DeepSeek Harness，分别设置模型、推理强度、权限和超时。DeepSeek 官方渠道原生支持 `off` / `low` / `high`（默认）/ `max` 四档推理强度；第三方兼容渠道（如 Qwen）按桌面 `cordis.patch.yml` 中的 `reasoningEfforts` 声明自动启用对应档位，未声明时自动置灰禁用。
-- **三套主题**包括「风绫 / 花月 / 墨月」。风绫默认横幅是原创 SVG 插画，也可以上传自己的图片，拖动调整构图、微调缩放并保存。
-- **Codex 极速推理**为支持的模型启用 `service_tier="priority"`，适用模型的速度约为 1.5× 或 2×，具体取决于模型。面板也可将模型、推理强度和速度档位同步到 Codex 全局 `config.toml`。
-- **双保险超时**同时监控无输出时长与任务总时长。关闭代理时启动脚本返回 `42`，触发超时后终止进程树并返回 `124`。
-- **DeepSeek 实时余额与峰谷价**可手动刷新余额，失败后回退到本地账本。面板按北京时间显示 DeepSeek 官方渠道下一次峰谷价切换的倒计时，内置 2026 年节假日表。
+## MCP 工具与视图
 
-## 常用命令
+| 工具 | 视图与入口 | 用途 |
+| --- | --- | --- |
+| `open_agent_desk` | `ui://antigravity-agent-desk/app.html`；`aux_pane` 与 `global` | 打开「子代理控制台」，管理三代理开关、模型、额度与横幅。 |
+| `open_collab_board` | `ui://antigravity-agent-desk/board.html`；仅 `aux_pane`（标题「协作看板」） | 打开协作看板；可选 `workDir` 按工作区筛选，空参数汇总全部工作区。 |
 
-在插件目录下使用 PowerShell 运行子代理。两个脚本均默认读取 `data/settings.json`，并接受 `-WorkDir` 和 `-PromptFile`。
+协作看板与子代理控制台相互独立：看板只读取本地活动日志，不会改动控制台的面板状态；控制台也不依赖看板即可正常使用。
+
+## 常用命令与默认分工优先级
+
+当前默认三代理分工阵型（详见 `rules/AGENTS.md` 与 `skills/antigravity-agent-desk/SKILL.md`）：
+
+1. **GitHub Copilot CLI（日常连续主力，默认推荐 `mai-code-2`）**：负责强耦合主干开发、多文件工程实现、前端页面与交互重构、长上下文连续迭代与 GitHub 生态任务；Codex 额度偏紧时无缝承接全部重活；
+2. **Codex CLI（ChatGPT Plus 高价值主力 · 优先吃满 5h/周窗）**：额度充裕时主动高频派发，承担后端核心模块、复杂算法与契约、疑难 Bug 排查、核心单测与第二视角审查，可与 Copilot 错位并行；额度偏低时收缩为仅做关键复核；
+3. **DSH（DeepSeek / Qwen · 简单重复并发副手，峰谷弹性分流）**：承担简单、独立、可并发的重复任务（只读摸底、信息抽取、多目标核对、文档/小脚本生成），保持 2–4 路即用即消并发；北京时间谷价半价时段（工作日 `12:00–14:00`、`18:00–09:00` 及周末节假日全天）积极分流，峰价时段克制调用。
 
 ```powershell
-.\scripts\run-codex-sol.ps1 -Prompt '检查当前目录的项目结构' -Mode read-only
+.\scripts\run-copilot-agent.ps1 -Prompt '检查当前目录的项目结构' -Mode read-only
 .\scripts\run-dsh-agent.ps1 -Prompt '总结当前目录的 README' -Mode read-only
+.\scripts\run-codex-sol.ps1 -Prompt '检查当前目录的项目结构' -Mode read-only
 ```
 
 ## 环境变量
 
-请在启动 Antigravity 或调用脚本之前设置需要覆盖的变量。通常只需要填写未被自动发现的目录或程序路径。
-
 | 变量 | 用途 | 默认行为 |
 | --- | --- | --- |
-| `ANTIGRAVITY_PLUGIN_DIR` | 一键安装、升级或卸载的目标目录 | 使用 `~/.gemini/config/plugins/antigravity-codex-dsh-desk` |
-| `AGENT_DESK_DATA_DIR` | MCP 服务的数据目录，`--data-dir` 优先 | 使用插件内的 `data/` |
-| `AGENT_DESK_APP_HTML` | MCP 服务加载的界面文件 | 使用插件内的 `dist/app.html` |
-| `CODEX_HOME` | Codex 配置、模型缓存与会话目录 | 使用 `~/.codex` |
-| `CODEX_BIN` | Codex CLI 的完整路径。面板的实时额度 RPC 使用可直接执行的二进制。 | 启动脚本在 `PATH`、Windows 应用包及 npm 全局目录中检测 |
-| `DSH_HOME` | DSH 桌面配置、账本与凭据目录 | 使用 `~/.dsh` |
-| `DSH_CLI_PATH` | DSH CLI 的完整路径 | 控制台和启动脚本检查 `PATH`、Windows 卸载注册表和 DeepSeek Harness 常见安装目录 |
+| `ANTIGRAVITY_PLUGIN_DIR` | 安装、升级或卸载的目标目录 | `~/.gemini/config/plugins/antigravity-agent-desk` |
+| `AGENT_DESK_DATA_DIR` | MCP 服务的数据目录，`--data-dir` 优先 | 插件内的 `data/` |
+| `AGENT_DESK_APP_HTML` | MCP 服务加载的界面文件 | 插件内的 `dist/app.html` |
+| `CODEX_HOME` | Codex 配置、模型缓存与会话目录 | `~/.codex` |
+| `CODEX_BIN` | Codex CLI 的完整路径 | 优先探测原生 `codex.exe`（PATH / WindowsApps），回退 `codex.cmd` |
+| `DSH_HOME` | DSH 桌面配置、账本与凭据目录 | `~/.dsh` |
+| `DSH_CLI_PATH` | DSH CLI 的完整路径 | 探测 `PATH`、卸载注册表与常见安装目录 |
+| `COPILOT_HOME` | Copilot CLI 本地配置目录 | `~/.copilot` |
+| `COPILOT_BIN` | Copilot CLI 的完整路径 | 探测 `PATH` 与 `%LOCALAPPDATA%\GitHubCopilotCLI\copilot.exe` |
 
-运行脚本时，可通过 `-CodexPath` 或 `-DshPath` 指定本次调用使用的 CLI，也可通过 `-SettingsPath` 指定面板设置文件。
+## 本地数据文件
 
-## 安全与隐私
+所有运行数据都保存在插件目录的 `data/` 下，安装器无损升级时会完整保留：
 
-面板、MCP 服务和设置文件均在本地运行，默认从磁盘读取额度与余额，后台零网络轮询。峰谷价倒计时在面板内更新。
-
-插件不上传或打印密钥和凭据。手动查询实时额度或余额时，Codex 或 DeepSeek 使用现有登录态或 API 凭据完成相应服务的认证。代理任务由相应 CLI 与所选服务通信。个人设置、自定义横幅与构图保存在 `data/`，该目录默认由 Git 忽略。
+| 文件 | 说明 |
+| --- | --- |
+| `data/settings.json` | 三代理开关、模型、推理强度、权限与双超时等面板设置。 |
+| `data/copilot-usage.json` | Copilot 调度脚本聚合写入的 AI Credits / Premium Requests / Token 账本。 |
+| `data/copilot-models-cache.json` | Copilot 模型与额度快照缓存，供面板离线读取。 |
+| `data/activity.jsonl` | 协作看板的活动日志，由三个调度脚本自动追加写入；超过 300 行时自动裁剪并保留最近 200 行，无损升级保留。 |
 
 ## 本地开发与测试
 
@@ -102,8 +104,6 @@ npm run build:ui
 npm test
 ```
 
-构建产物位于 `dist/app.html`。安装依赖后，可离线运行测试。后端测试使用临时目录模拟 Codex 会话、模型缓存、DSH 渠道和账本，模拟实时余额接口，并启动本地 MCP stdio 进程验证工具与 UI 资源。安装器测试覆盖预览、全新安装、保留个人配置的升级和卸载。
-
 ## 许可证
 
-项目采用 [MIT 许可证](LICENSE)。
+项目采用 [MIT 许可证](LICENSE)，衍生自 [Antigravity-codex-dsh-desk](https://github.com/nianuo/Antigravity-codex-dsh-desk)。
