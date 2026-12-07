@@ -22,7 +22,9 @@ param(
     [string]$DshPath,
     [ValidateRange(0, 2147483647)]
     [int]$MaxTotalTimeoutSec = 0,
-    [string]$ConversationId = ""
+    [string]$ConversationId = "",
+    [ValidateRange(-1, 2147483647)]
+    [int]$MaxThinkingSec = -1
 )
 
 $ErrorActionPreference = "Stop"
@@ -78,80 +80,285 @@ if (-not $hasLivenessMonitor) {
         }
         return @{ killOk = $exited; detail = "taskkill_ok=$taskkillOk, root_exited=$exited" }
     }
+}
 
-    function Invoke-DeskProcessMonitor {
-        param(
-            [System.Diagnostics.Process]$Process,
-            [int]$IdleTimeoutSec,
-            [int]$MaxTotalTimeoutSec,
-            [System.Diagnostics.Stopwatch]$TotalSw,
-            [byte[]]$PromptBytes,
-            [System.Text.StringBuilder]$Stdout,
-            [System.Text.StringBuilder]$Stderr,
-            [System.Text.StringBuilder]$OutputText
-        )
-        $drainGrace = 5000
+function Update-DshThinking {
+    param(
+        [hashtable]$Round,
+        [double]$Elapsed,
+        [string]$Chunk,
+        [bool]$IsStdout,
+        [switch]$Json
+    )
+
+    if ($null -ne $Round.started -and $Elapsed - $Round.lastActivity -gt $Round.grace) {
+        $Round.started = $null
+    }
+    if ($Json) {
+        if (-not $IsStdout) { return }
+        $lines = ($Round.carry + $Chunk) -split "\r?\n"
+        $Round.carry = $lines[-1]
+        for ($i = 0; $i -lt $lines.Length - 1; $i++) {
+            if ([string]::IsNullOrWhiteSpace($lines[$i])) { continue }
+            try { $event = ConvertFrom-Json -InputObject $lines[$i] -ErrorAction Stop } catch { continue }
+            if ($event.type -isnot [string]) { continue }
+            if ($event.type -ceq "thinking") {
+                if ($null -eq $Round.started) { $Round.started = $Elapsed }
+                $Round.lastActivity = $Elapsed
+            } else {
+                $Round.started = $null
+            }
+        }
+        return
+    }
+
+    if ($IsStdout) {
+        $Round.started = $null
+        return
+    }
+    $lines = ($Round.carry + $Chunk) -split "\r?\n"
+    $Round.carry = $lines[-1]
+    # Ignore unfinished lines that cannot be a reasoning header.
+    if (-not ($Round.carry.StartsWith("dsh:") -or "dsh:".StartsWith($Round.carry))) {
+        $Round.carry = " "
+    }
+    for ($i = 0; $i -lt $lines.Length - 1; $i++) {
+        if ($lines[$i] -cmatch '^dsh:\s*reasoning:\s*$') {
+            $Round.started = $Elapsed
+            $Round.lastActivity = $Elapsed
+        }
+    }
+    if ($null -ne $Round.started -and -not [string]::IsNullOrWhiteSpace($Chunk)) {
+        $Round.lastActivity = $Elapsed
+    }
+}
+
+# DSH handles reasoning events alongside the shared process and session probes.
+function Invoke-DshProcessMonitor {
+    param(
+        [System.Diagnostics.Process]$Process,
+        [string]$Agent,
+        [string]$SessionId,
+        [datetime]$StartTimeUtc = [datetime]::MinValue,
+        [string]$SessionProbeHintPath = $env:ANTIGRAVITY_DESK_SESSION_PROBE_FILE,
+        [int]$IdleTimeoutSec,
+        [int]$MaxTotalTimeoutSec,
+        [System.Diagnostics.Stopwatch]$TotalSw,
+        [byte[]]$PromptBytes,
+        [System.Text.StringBuilder]$Stdout,
+        [System.Text.StringBuilder]$Stderr,
+        [System.Text.StringBuilder]$OutputText,
+        [scriptblock]$OnHeartbeat,
+        [int]$MaxThinkingSec,
+        [switch]$Json
+    )
+
+    $drainGrace = 5000
+    if ($hasLivenessMonitor) {
+        $interval = Get-DeskLivenessSetting 'ANTIGRAVITY_DESK_PROBE_INTERVAL_MS' 5000 200
+        $observeGrace = Get-DeskLivenessSetting 'ANTIGRAVITY_DESK_OBSERVE_GRACE_SEC' `
+            ([Math]::Min(60, [Math]::Max(15, [int][Math]::Round($IdleTimeoutSec * 0.25))))
+        $maxIdleGrace = Get-DeskLivenessSetting 'ANTIGRAVITY_DESK_MAX_IDLE_GRACE_SEC' ([Math]::Min($IdleTimeoutSec, 600))
+        $drainGrace = Get-DeskLivenessSetting 'ANTIGRAVITY_DESK_DRAIN_GRACE_MS' $drainGrace
+        $baselineAt = $IdleTimeoutSec - [Math]::Min(15.0, $IdleTimeoutSec * 0.2)
+        $idleLimit = [double]$IdleTimeoutSec + $maxIdleGrace
+        if ($SessionProbeHintPath) {
+            try { $SessionProbeHintPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SessionProbeHintPath) } catch {}
+        }
+    } else {
         $drainOverride = 0
         if ([int]::TryParse($env:ANTIGRAVITY_DESK_DRAIN_GRACE_MS, [ref]$drainOverride)) {
             $drainGrace = [Math]::Max(0, $drainOverride)
         }
-        $streams = @(
-            @{ reader = $Process.StandardOutput; console = [Console]::Out; text = $Stdout; full = $OutputText; buffer = [char[]]::new(4096) }
-            @{ reader = $Process.StandardError; console = [Console]::Error; text = $Stderr; buffer = [char[]]::new(4096) }
-        )
-        foreach ($stream in $streams) { $stream.read = $stream.reader.ReadAsync($stream.buffer, 0, $stream.buffer.Length) }
-        $stdin = $Process.StandardInput.BaseStream
-        $write = if ($null -ne $PromptBytes) { $stdin.WriteAsync($PromptBytes, 0, $PromptBytes.Length) }
-        if (-not $write) { $stdin.Close() }
-        $lastOutput = ""
-        $lastOutputElapsed = 0.0
-        $exitElapsed = $null
-        while ($true) {
-            for ($pass = 0; $pass -lt 64; $pass++) {
-                $ready = $false
-                foreach ($stream in $streams) {
-                    if ($null -eq $stream.read -or -not $stream.read.IsCompleted) { continue }
-                    $ready = $true
-                    try { $n = $stream.read.GetAwaiter().GetResult() }
-                    catch { $stream.read = $null; continue }
-                    if ($n -eq 0) { $stream.read = $null; continue }
-                    $lastOutputElapsed = $TotalSw.Elapsed.TotalSeconds
-                    $lastOutput = [datetime]::UtcNow.ToString("o")
-                    $chunk = [string]::new($stream.buffer, 0, $n)
-                    if ($stream.text.Length -lt 256KB) {
-                        [void]$stream.text.Append($chunk, 0, [Math]::Min($n, 256KB - $stream.text.Length))
-                    }
-                    if ($null -ne $stream.full) { [void]$stream.full.Append($chunk) }
-                    try { $stream.console.Write($chunk) } catch {}
-                    $stream.read = $stream.reader.ReadAsync($stream.buffer, 0, $stream.buffer.Length)
-                }
-                if (-not $ready) { break }
-            }
-            $elapsed = $TotalSw.Elapsed.TotalSeconds
-            if ($Process.HasExited) {
-                if ($null -eq $exitElapsed) { $exitElapsed = $elapsed }
-                if ($null -eq $streams[0].read -and $null -eq $streams[1].read) {
-                    return @{ exitCode = $Process.ExitCode; lastOutputAt = $lastOutput }
-                }
-                if (($elapsed - $exitElapsed) * 1000 -ge $drainGrace) {
-                    return @{ exitCode = $Process.ExitCode; lastOutputAt = $lastOutput; detail = "pipe_drain_expired" }
-                }
-            } else {
-                $reason = if ($elapsed -ge $MaxTotalTimeoutSec) { "total_timeout" }
-                    elseif ($elapsed - $lastOutputElapsed -ge $IdleTimeoutSec) { "idle_timeout" }
-                if ($reason) {
-                    if ($Process.HasExited) { continue }
-                    $stopped = Stop-DeskProcessTree -Process $Process
-                    return @{ exitCode = 124; timeoutReason = $reason; killOk = $stopped.killOk; detail = $stopped.detail; lastOutputAt = $lastOutput }
-                }
-            }
-            if ($write -and $write.IsCompleted) {
-                try { $stdin.Close() } catch {}
-                $write = $null
-            }
-            Start-Sleep -Milliseconds 25
-        }
     }
+    $captureLimit = 256KB
+    $round = @{ carry = ""; started = $null; lastActivity = -1; grace = [Math]::Min(8.0, [Math]::Max(1.5, $MaxThinkingSec * 0.5)) }
+
+    $streams = @(
+        @{ isStdout = $false; reader = $Process.StandardError; console = [Console]::Error; text = $Stderr; buffer = [char[]]::new(4096) }
+        @{ isStdout = $true; reader = $Process.StandardOutput; console = [Console]::Out; text = $Stdout; full = $OutputText; buffer = [char[]]::new(4096) }
+    )
+    foreach ($stream in $streams) { $stream.read = $stream.reader.ReadAsync($stream.buffer, 0, $stream.buffer.Length) }
+    $stdin = $Process.StandardInput.BaseStream
+    $write = if ($null -ne $PromptBytes) { $stdin.WriteAsync($PromptBytes, 0, $PromptBytes.Length) }
+    if (-not $write) { $stdin.Close() }
+
+    $state = 'active'
+    $detail = ''
+    $lastOutput = ''
+    $lastOutputElapsed = 0.0
+    $heartbeatElapsed = 0.0
+    $heartbeatState = 'active'
+    $observingSince = $null
+    $noEvidenceSince = $null
+    $misses = 0
+    $errorsInRow = 0
+    $baselineTaken = $false
+    $previousTree = $previousSession = $probe = $null
+    $knownDescendants = @{}
+    $probeAt = 0.0
+    $exitCode = $null
+    $exitElapsed = 0.0
+    $timeoutReason = ''
+    $killOk = $null
+
+    while ($true) {
+        $drainStarted = $TotalSw.Elapsed.TotalSeconds
+        # Alternate streams and bound each drain so flooding cannot starve deadlines.
+        for ($pass = 0; $pass -lt 64; $pass++) {
+            $ready = $false
+            foreach ($stream in $streams) {
+                if ($null -eq $stream.read -or -not $stream.read.IsCompleted) { continue }
+                $ready = $true
+                try { $n = $stream.read.GetAwaiter().GetResult() }
+                catch { $stream.read = $null; continue }
+                if ($n -eq 0) { $stream.read = $null; continue }
+                $lastOutputElapsed = $TotalSw.Elapsed.TotalSeconds
+                $lastOutput = [datetime]::UtcNow.ToString('o')
+                $state = 'active'
+                $detail = 'output'
+                $observingSince = $noEvidenceSince = $null
+                $misses = $errorsInRow = 0
+                $baselineTaken = $false
+                $previousTree = $previousSession = $probe = $null
+
+                $chunk = [string]::new($stream.buffer, 0, $n)
+                if ($MaxThinkingSec -gt 0) {
+                    Update-DshThinking -Round $round -Elapsed $lastOutputElapsed -Chunk $chunk -IsStdout $stream.isStdout -Json:$Json
+                }
+                if ($null -ne $stream.text -and $stream.text.Length -lt $captureLimit) {
+                    [void]$stream.text.Append($chunk, 0, [Math]::Min($n, $captureLimit - $stream.text.Length))
+                }
+                if ($null -ne $stream.full) { [void]$stream.full.Append($chunk) }
+                try { $stream.console.Write($chunk) } catch {}
+                $stream.read = $stream.reader.ReadAsync($stream.buffer, 0, $stream.buffer.Length)
+            }
+            if (-not $ready) { break }
+        }
+
+        $elapsed = $TotalSw.Elapsed.TotalSeconds
+        if ($Process.HasExited) {
+            if ($null -eq $exitCode) {
+                $exitCode = $Process.ExitCode
+                $exitElapsed = $elapsed
+            }
+            if ($null -eq $streams[0].read -and $null -eq $streams[1].read) { break }
+            if (($elapsed - $exitElapsed) * 1000 -ge $drainGrace) {
+                $detail = 'pipe_drain_expired'
+                if ($hasLivenessMonitor) {
+                    $orphanTree = Get-DeskProcessTreeSnapshot -RootPid $Process.Id -RootStartTimeUtc $StartTimeUtc `
+                        -RootExitedAtUtc $Process.ExitTime.ToUniversalTime()
+                    foreach ($key in $orphanTree.descendantKeys.Keys) { $knownDescendants[$key] = $orphanTree.descendantKeys[$key] }
+                    $stopped = Stop-DeskProcessTree -Process $Process -Descendants $knownDescendants
+                    $detail += '; ' + $stopped.detail
+                }
+                break
+            }
+            Start-Sleep -Milliseconds 20
+            continue
+        }
+
+        $quiet = $elapsed - $lastOutputElapsed
+        if ($elapsed -ge $MaxTotalTimeoutSec) {
+            $timeoutReason = 'total_timeout'
+        } elseif ($null -ne $round.started -and $round.lastActivity -ge $drainStarted -and
+            $round.lastActivity - $round.started -ge $MaxThinkingSec) {
+            # A fresh thinking event confirms the round is still active.
+            $timeoutReason = 'thinking_timeout'
+        } elseif (-not $hasLivenessMonitor) {
+            if ($quiet -ge $IdleTimeoutSec) { $timeoutReason = 'idle_timeout' }
+        } else {
+            if ($null -ne $probe) {
+                if ($probe.baseline) {
+                    $baselineTaken = $true
+                } else {
+                    $treeDelta = Measure-DeskTreeDelta -Previous $previousTree -Current $probe.tree
+                    $sessionActive = $false
+                    if ($previousSession.ok -and $probe.session.ok -and $probe.session.path -and
+                        $previousSession.sessionId -eq $probe.session.sessionId) {
+                        if ($previousSession.path -eq $probe.session.path) {
+                            $sessionActive = $probe.session.length -gt $previousSession.length -or
+                                $probe.session.lastWriteUtc -gt $previousSession.lastWriteUtc
+                        } elseif (-not $previousSession.path) {
+                            $sessionActive = $probe.session.lastWriteUtc -ge $StartTimeUtc
+                        }
+                    }
+                    $detail = 'session_active={0}; {1}' -f $sessionActive, $treeDelta.detail
+                    if ($treeDelta.treeActive -or $sessionActive) {
+                        $state = 'grace_active'
+                        $misses = $errorsInRow = 0
+                        $noEvidenceSince = $elapsed
+                    } else {
+                        $state = 'observing'
+                        if (-not $probe.tree.ok -or -not $probe.session.ok) {
+                            $errorsInRow++
+                            $detail = 'probe_error; ' + $detail
+                        } else {
+                            $errorsInRow = 0
+                        }
+                        if ($errorsInRow -eq 0 -or $errorsInRow -gt 2) { $misses++ }
+                        if (($misses -ge 3 -and $elapsed - $observingSince -ge $observeGrace) -or
+                            ($misses -ge 2 -and $elapsed - $noEvidenceSince -ge $observeGrace)) {
+                            $timeoutReason = 'idle_timeout'
+                        }
+                    }
+                }
+                if ($probe.tree.ok) { $previousTree = $probe.tree }
+                if ($probe.session.ok) { $previousSession = $probe.session }
+                $probe = $null
+            }
+
+            if ($quiet -ge $IdleTimeoutSec -and $null -eq $observingSince) {
+                $observingSince = $noEvidenceSince = $elapsed
+                $state = 'observing'
+                $detail = 'idle_threshold_reached'
+                $probeAt = $elapsed
+            }
+            if ($state -eq 'grace_active' -and $quiet -ge $idleLimit) {
+                $timeoutReason = 'idle_grace_exhausted'
+            }
+        }
+
+        if ($timeoutReason) {
+            if ($Process.HasExited) { $timeoutReason = ''; continue }
+            $stopArgs = @{ Process = $Process }
+            if ($hasLivenessMonitor) { $stopArgs.Descendants = $knownDescendants }
+            $stopped = Stop-DeskProcessTree @stopArgs
+            $killOk = $stopped.killOk
+            $detail = (@($detail, $stopped.detail) | Where-Object { $_ }) -join '; '
+            $exitCode = if ($timeoutReason -eq 'thinking_timeout') { 125 } else { 124 }
+            break
+        }
+
+        if ($write -and $write.IsCompleted) {
+            try { $stdin.Close() } catch {}
+            $write = $null
+        }
+        $heartbeatInterval = if ($state -eq 'active') { 30 } else { 25 }
+        if ($OnHeartbeat -and ($state -ne $heartbeatState -or
+            (($state -ne 'active' -or $lastOutput) -and $elapsed - $heartbeatElapsed -ge $heartbeatInterval))) {
+            try { $null = & $OnHeartbeat $state $detail $lastOutput } catch {}
+            $heartbeatState = $state
+            $heartbeatElapsed = $elapsed
+        }
+        if ($hasLivenessMonitor -and (($quiet -ge $baselineAt -and -not $baselineTaken) -or
+            ($null -ne $observingSince -and $elapsed -ge $probeAt))) {
+            $tree = Get-DeskProcessTreeSnapshot -RootPid $Process.Id -RootStartTimeUtc $StartTimeUtc
+            foreach ($key in $tree.descendantKeys.Keys) { $knownDescendants[$key] = $tree.descendantKeys[$key] }
+            $probe = @{
+                baseline = -not $baselineTaken
+                tree = $tree
+                session = Get-DeskSessionSnapshot -Agent $Agent -SessionId $SessionId -StartTimeUtc $StartTimeUtc `
+                    -SessionProbeHintPath $SessionProbeHintPath -Previous $previousSession
+            }
+            if ($baselineTaken) { $probeAt = $TotalSw.Elapsed.TotalSeconds + $interval / 1000.0 }
+            # Give output and root exit priority over the newly sampled evidence.
+            continue
+        }
+        Start-Sleep -Milliseconds 25
+    }
+
+    return @{ exitCode = $exitCode; timeoutReason = $timeoutReason; killOk = $killOk; lastOutputAt = $lastOutput; detail = $detail }
 }
 
 $activityStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -266,32 +473,75 @@ $effectiveModel = $effectiveModel.Trim()
 $officialProviders = @("deepseek-official", "deepseek-account")
 $officialEfforts = @("off", "low", "high", "max")
 $isOfficial = $effectiveProvider -cin $officialProviders
+$allowedEfforts = if ($isOfficial) { $officialEfforts } else { @("off", "minimal", "low", "medium", "high", "xhigh", "max") }
+$emitReasoningEffort = "off"
 $hasEffortOverride = $PSBoundParameters.ContainsKey("ReasoningEffort")
-$candidateEffort = if ($desk.reasoningEffort -is [string]) { $desk.reasoningEffort.Trim() } else { "" }
-$emitReasoningEffort = ""
 if ($hasEffortOverride) {
     $emitReasoningEffort = $ReasoningEffort.ToLowerInvariant()
-    if ($isOfficial -and $emitReasoningEffort -cnotin $officialEfforts) {
+    if ($emitReasoningEffort -cnotin $allowedEfforts) {
         throw "DeepSeek 官方渠道的推理强度仅支持 off、low、high、max，收到：$ReasoningEffort。"
     }
-} elseif ($isOfficial) {
-    $emitReasoningEffort = if ($candidateEffort -cin $officialEfforts) { $candidateEffort } else { "high" }
+} elseif ($desk.reasoningEffort -is [string] -and $desk.reasoningEffort.Trim() -cin $allowedEfforts) {
+    $emitReasoningEffort = $desk.reasoningEffort.Trim()
 }
 
-function Get-DshDeclaredEfforts([string]$LlmYaml, [string]$ProviderId, [string]$ModelId) {
-    $inputJson = ConvertTo-Json -InputObject @($LlmYaml, $ProviderId, $ModelId) -Compress
-    $base64 = [Convert]::ToBase64String($utf8NoBom.GetBytes($inputJson))
+$effectiveMaxThinkingSec = 60
+if ($MaxThinkingSec -ge 0) {
+    $effectiveMaxThinkingSec = $MaxThinkingSec
+} elseif (($desk.maxThinkingSec -is [int] -or $desk.maxThinkingSec -is [long] -or $desk.maxThinkingSec -is [double]) -and
+    ($desk.maxThinkingSec -eq 0 -or ($desk.maxThinkingSec -ge 15 -and $desk.maxThinkingSec -le 600)) -and
+    $desk.maxThinkingSec -eq [Math]::Truncate($desk.maxThinkingSec)) {
+    $effectiveMaxThinkingSec = $desk.maxThinkingSec
+}
+
+function Write-DshOverlay([string]$FilePath, [string]$LlmYaml) {
     $backendPath = Join-Path (Split-Path -Parent $PSScriptRoot) "src\backend.mjs"
-    $efforts = $base64 | & node --input-type=module -e '
+    if (-not (Test-Path -LiteralPath $backendPath -PathType Leaf)) {
+        # A standalone launcher still supports built-in channels and preserves the desktop item.
+        $items = @()
+        if ($LlmYaml.Trim()) { $items += $LlmYaml.TrimEnd() }
+        if ($isOfficial) {
+            $thinking = if ($emitReasoningEffort -eq "off") { "disabled" } else { "enabled" }
+            foreach ($plugin in @("llm-deepseek", "llm-deepseek-account")) {
+                $name = if ($plugin -eq "llm-deepseek") { "dsh-llm-deepseek-api-key" } else { "dsh-llm-deepseek-account" }
+                $items += @(
+                    "- id: $plugin"
+                    ('  name: "@deepseek-ai/{0}"' -f $name)
+                    "  config:"
+                    "    thinking: $thinking"
+                    "    reasoningEffort: $emitReasoningEffort"
+                )
+            }
+        }
+        $items += @(
+            "- id: agent-default-model"
+            '  name: "@deepseek-ai/dsh-agent-default-model"'
+            "  config:"
+            "    provider: $(ConvertTo-Json -InputObject $effectiveProvider -Compress)"
+            "    model: $(ConvertTo-Json -InputObject $effectiveModel -Compress)"
+        )
+        if ($isOfficial -or $hasEffortOverride) {
+            $items += "    reasoningEffort: $(ConvertTo-Json -InputObject $emitReasoningEffort -Compress)"
+        }
+        [System.IO.File]::WriteAllText($FilePath, (($items -join [Environment]::NewLine) + [Environment]::NewLine), $utf8NoBom)
+        return
+    }
+    $inputJson = ConvertTo-Json -InputObject @{
+        llmYaml = $LlmYaml
+        provider = $effectiveProvider
+        model = $effectiveModel
+        reasoningEffort = $emitReasoningEffort
+    } -Compress
+    $base64 = [Convert]::ToBase64String($utf8NoBom.GetBytes($inputJson))
+    $base64 | & node --input-type=module -e '
         import fs from ''node:fs'';
         import { pathToFileURL } from ''node:url'';
-        const { readDshDeclaredEfforts } = await import(pathToFileURL(process.argv[1]));
+        const [backendPath, overlayPath] = process.argv.slice(1);
+        const { buildDshOverlayYaml } = await import(pathToFileURL(backendPath));
         const input = Buffer.from(fs.readFileSync(0, ''utf8''), ''base64'').toString(''utf8'');
-        const efforts = readDshDeclaredEfforts(...JSON.parse(input));
-        for (const effort of efforts) console.log(effort);
-    ' -- $backendPath
-    if ($LASTEXITCODE -ne 0) { throw "读取 DSH 第三方模型推理档位失败。" }
-    return $efforts
+        fs.writeFileSync(overlayPath, buildDshOverlayYaml(JSON.parse(input)), ''utf8'');
+    ' -- $backendPath $FilePath
+    if ($LASTEXITCODE -ne 0) { throw "生成 DSH 临时配置失败。" }
 }
 
 function Find-DshCli {
@@ -365,7 +615,7 @@ $dshHomePath = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path ([Environme
 $desktopPatch = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $dshHomePath "profiles\desktop\cordis.patch.yml"))
 
 # Preserve the complete desktop item, including provider configuration and environment references.
-$overlayItems = @()
+$llmYaml = ""
 if (Test-Path -LiteralPath $desktopPatch -PathType Leaf) {
     $desktopYaml = [System.IO.File]::ReadAllText($desktopPatch, $utf8NoBom)
     $topLevel = [regex]::Match($desktopYaml, '(?m)^(?<indent> *)-(?:[ \t]|\r?$)')
@@ -376,25 +626,11 @@ if (Test-Path -LiteralPath $desktopPatch -PathType Leaf) {
             $normalized = $item -replace "(?m)^$indent", ""
             $normalized = $normalized -replace '(?ms)^ *(?:---|\.\.\.)[ \t]*(?:\r?\n|$).*', ''
             if ($normalized -match '(?m)^-[ \t]+id:[ \t]+(?:llm-pi-ai|"llm-pi-ai"|''llm-pi-ai'')[ \t]*(?:#.*)?\r?$') {
-                $overlayItems += $normalized.TrimEnd()
-                if (-not $isOfficial -and -not $hasEffortOverride -and $candidateEffort) {
-                    $declaredEfforts = @(Get-DshDeclaredEfforts $normalized $effectiveProvider $effectiveModel)
-                    if ($candidateEffort -cin $declaredEfforts) { $emitReasoningEffort = $candidateEffort }
-                }
+                $llmYaml = $normalized
                 break
             }
         }
     }
-}
-$overlayItems += @(
-    "- id: agent-default-model"
-    '  name: "@deepseek-ai/dsh-agent-default-model"'
-    "  config:"
-    "    provider: $(ConvertTo-Json -InputObject $effectiveProvider -Compress)"
-    "    model: $(ConvertTo-Json -InputObject $effectiveModel -Compress)"
-)
-if (-not [string]::IsNullOrWhiteSpace($emitReasoningEffort)) {
-    $overlayItems += "    reasoningEffort: $(ConvertTo-Json -InputObject $emitReasoningEffort -Compress)"
 }
 
 function Write-Utf8File([string]$FilePath, [string]$Content) {
@@ -481,7 +717,7 @@ $started = $false
 $timedOut = $false
 $exitCode = $null
 try {
-    Write-Utf8File $overlayPath (($overlayItems -join [Environment]::NewLine) + [Environment]::NewLine)
+    Write-DshOverlay $overlayPath $llmYaml
     $started = $proc.Start()
     if (-not $started) { throw "无法启动 DSH CLI。" }
 
@@ -533,11 +769,19 @@ try {
             }
         }
     }
-    $monitorResult = Invoke-DeskProcessMonitor @monitorArgs
+    if ($hasLivenessMonitor -and $effectiveMaxThinkingSec -eq 0) {
+        $monitorResult = Invoke-DeskProcessMonitor @monitorArgs
+    } else {
+        $monitorResult = Invoke-DshProcessMonitor @monitorArgs -MaxThinkingSec $effectiveMaxThinkingSec -Json:$Json
+    }
     $exitCode = $monitorResult.exitCode
     $timedOut = [bool]$monitorResult.timeoutReason
     if ($timedOut) {
         $activityErrorMessage = switch ($monitorResult.timeoutReason) {
+            "thinking_timeout" {
+                $elapsed = '{0:F1}' -f $activityStopwatch.Elapsed.TotalSeconds
+                "DSH 触发思考超时熔断（阈值 $($effectiveMaxThinkingSec) 秒，已运行 $elapsed 秒），已执行进程树清理。请切回 off 或拆小任务后重试。"
+            }
             "total_timeout" { "DSH 触发总时长兜底超时（上限 $($effectiveTotalTimeout)s）。" }
             "idle_grace_exhausted" { "DSH 触发无输出静默超时（静默宽限已用尽，静默阈值 $($effectiveTimeout)s）。" }
             default { "DSH 触发无输出静默超时（静默阈值 $($effectiveTimeout)s）。" }
@@ -567,7 +811,7 @@ try {
         $monitorResult.detail = $stopped.detail
     }
     # 进程清理后只写一次 finish 事件。
-    $activityFinalExit = if ($timedOut) { 124 } elseif ($null -ne $exitCode) { [int]$exitCode } else { 1 }
+    $activityFinalExit = if ($null -ne $exitCode) { [int]$exitCode } else { 1 }
     $activityFinalStatus = if ($timedOut) { "timeout" } elseif ($activityFinalExit -eq 0) { "done" } else { "failed" }
     $activityOutText = $activityStdout.ToString()
     $activityErrorText = $activityStderr.ToString()

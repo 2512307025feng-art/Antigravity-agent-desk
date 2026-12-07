@@ -8,6 +8,8 @@
 
 准备 Node.js 22 或以上版本、PowerShell 及支持 MCP Apps 的 Antigravity，以及本机对应的 Codex CLI、DeepSeek Harness 或 GitHub Copilot CLI。
 
+Windows 上的 Codex 实时额度刷新兼容 Microsoft Store 版 `codex.exe` 和 `npm i -g @openai/codex` 安装的 CLI。控制台会自动识别 npm 生成的 `codex.cmd`，无需手动指定 `.exe`。
+
 ### 本地仓库一键安装 / 无损升级
 
 在仓库根目录执行：
@@ -35,7 +37,7 @@ node .\bin\install.mjs
 
 - **三代理自动探测**：自动探测本机 Codex、DSH 与 GitHub Copilot CLI，支持单代理、双代理和三代理环境。首次初始化仅启用已安装的代理，已有 `data/settings.json` 时沿用用户设置。
 - **Codex 控制与 Windows 兼容优化**：管理 Codex 开关、模型、推理强度、极速推理（`service_tier="priority"`）、禁用 `node_repl` 与双超时，并同步全局 `config.toml`；后端优先探测原生 `codex.exe` 并兼容 `.cmd`，避免 Windows 下 `spawn EINVAL`。
-- **DSH（DeepSeek / Qwen）控制**：支持官方与第三方兼容渠道模型探测、动态推理档位、实时余额刷新（失败回退本地账本）及北京时间峰谷价倒计时。
+- **DSH（DeepSeek / Qwen）控制**：支持官方与第三方兼容渠道模型探测、动态推理档位、实时余额刷新（失败时优先显示上次实时余额，其次显示本地账本）及北京时间峰谷价倒计时。
 - **GitHub Copilot CLI 集成**：
   - 集成 `copilot.exe --headless --stdio` 原生 LSP 风格 JSON-RPC（`auth.getStatus`、`account.getQuota`、`models.list`），带超时、进程树清理与 15s 刷新冷却；
   - 默认打开面板**纯本地离线读取** `data/copilot-models-cache.json` 与 `data/copilot-usage.json`（零后台轮询），仅手动点击「实时刷新」时触发 RPC；
@@ -48,6 +50,9 @@ node .\bin\install.mjs
   - 纯本地读取 `data/activity.jsonl`，零外部依赖、零网络轮询、零模型 Token 消耗。
 - **三套主题与自定义横幅**：完整沿用「风绫 / 花月 / 墨月」三套主题与可拖拽缩放横幅，零外部 CDN 依赖。
 - **双保险超时与进程树清理**：三个脚本统一规范——开关关闭返回 `42`，未找到 CLI 返回 `127`，静默超时或总时长超限通过 `taskkill /T /F` 终止进程树并返回 `124`。
+- **DSH 推理档位**默认使用 `off`（关闭思考）。在 Codex 额度不足、需要 DSH 替补且任务需要推理时，推荐使用 `low`。DeepSeek 官方渠道支持 `off` / `low` / `high` / `max`。Qwen、GLM 等第三方兼容渠道使用 DSH 桌面版 `cordis.patch.yml` 中声明的档位，未声明时提供标准档位，显式禁用思考的模型会禁用档位选择。
+- **DSH 单轮思考超时熔断**默认阈值为 60 秒。单轮持续思考达到阈值时终止进程树并返回退出码 `125`，可在面板中调整，也可将 `dsh.maxThinkingSec` 设为 15–600 秒或设为 `0` 关闭熔断。
+- **DeepSeek 实时余额与峰谷价**可手动刷新余额。面板按北京时间显示 DeepSeek 官方渠道下一次峰谷价切换的倒计时，内置 2026–2027 年国务院官方节假日表，2028 年及以后按农历和节气规则离线推算。周末（含调休补班）均按全天谷价计算。可在 `data/holidays.json` 中覆盖指定年份的放假安排，例如 `{"2028":[["2028-01-01","2028-01-03"],"2028-06-09"]}`。日期区间包含起止两天，只有包含有效条目的年份才会覆盖内置或推算安排。
 
 ## MCP 工具与视图
 
@@ -80,7 +85,7 @@ node .\bin\install.mjs
 | `AGENT_DESK_DATA_DIR` | MCP 服务的数据目录，`--data-dir` 优先 | 插件内的 `data/` |
 | `AGENT_DESK_APP_HTML` | MCP 服务加载的界面文件 | 插件内的 `dist/app.html` |
 | `CODEX_HOME` | Codex 配置、模型缓存与会话目录 | `~/.codex` |
-| `CODEX_BIN` | Codex CLI 的完整路径 | 优先探测原生 `codex.exe`（PATH / WindowsApps），回退 `codex.cmd` |
+| `CODEX_BIN` | Codex CLI 的路径。Windows 上的控制台支持原生程序、批处理 shim 和可自动补全后缀的路径 | 在 `PATH`、Windows 应用包及 npm 全局目录中检测 |
 | `DSH_HOME` | DSH 桌面配置、账本与凭据目录 | `~/.dsh` |
 | `DSH_CLI_PATH` | DSH CLI 的完整路径 | 探测 `PATH`、卸载注册表与常见安装目录 |
 | `COPILOT_HOME` | Copilot CLI 本地配置目录 | `~/.copilot` |
@@ -92,7 +97,8 @@ node .\bin\install.mjs
 
 | 文件 | 说明 |
 | --- | --- |
-| `data/settings.json` | 三代理开关、模型、推理强度、权限与双超时等面板设置。 |
+| `data/settings.json` | 三代理开关、模型、推理强度、权限、双超时及 DSH 思考熔断设置。 |
+| `data/holidays.json` | 可选的 DeepSeek 峰谷价节假日覆盖表。 |
 | `data/copilot-usage.json` | Copilot 调度脚本聚合写入的 AI Credits / Premium Requests / Token 账本。 |
 | `data/copilot-models-cache.json` | Copilot 模型与额度快照缓存，供面板离线读取。 |
 | `data/activity.jsonl` | 协作看板的活动日志，由三个调度脚本自动追加写入；超过 300 行时自动裁剪并保留最近 200 行，无损升级保留。 |
@@ -103,6 +109,34 @@ node .\bin\install.mjs
 npm run build:ui
 npm test
 ```
+
+构建产物位于 `dist/app.html`。安装依赖后，可离线运行测试。后端测试使用临时目录模拟 Codex 会话、模型缓存、DSH 渠道和账本，模拟实时余额接口，并启动本地 MCP stdio 进程验证工具与 UI 资源。安装器测试覆盖预览、全新安装、保留个人配置的升级和卸载。
+
+## 更新日志
+
+### v1.4.1
+
+- DeepSeek 峰谷价新增 2027 年国务院官方放假表，2028 年及以后按农历和节气规则离线推算。支持通过 `data/holidays.json` 覆盖指定年份的放假安排。
+- 融合上游 Windows Codex npm shim 兼容修复和 DSH 思考熔断，保留三代理控制台与协作看板。
+
+### v1.4.0
+
+- 修复 Windows 上通过 `npm i -g @openai/codex` 安装时的实时额度刷新。跳过无后缀 POSIX shim，优先通过当前 Node 直接启动 `codex.js`，缺失时回退到 `cmd.exe` 包装。
+- DSH 推理档位默认设为 `off`，支持全渠道可控档位。新增 DSH 单轮思考超时熔断，默认 60 秒，退出码 `125`。
+
+### 上游 v1.3.0
+
+- 插件更名为 `antigravity-codex-dsh-desk`，支持单代理自动探测，并自动迁移旧目录 `codex-sol-desk/data/`。
+- DSH 面板更名为 DeepSeek Harness，新增推理强度配置。
+
+### 上游 v1.2.0
+
+- 新增 `npx -y github:nianuo/Antigravity-codex-dsh-desk` 一键安装和无损升级，提供卸载器，并补齐离线单元测试。
+
+### 上游 v1.1.0
+
+- 首发双子代理控制台（Codex + DSH），提供风绫、花月、墨月三套主题及可拖拽横幅。
+- 支持 Codex 极速推理与实时额度刷新、DeepSeek 实时余额与峰谷价倒计时，以及双保险超时控制。
 
 ## 许可证
 

@@ -29,10 +29,11 @@ const DEFAULT_DSH_SETTINGS = Object.freeze({
   enabled: true,
   provider: 'deepseek-official',
   model: 'deepseek-flash',
-  reasoningEffort: 'high',
+  reasoningEffort: 'off',
   mode: 'workspace-write',
   timeoutSec: 240,
   maxTotalTimeoutSec: 1800,
+  maxThinkingSec: 60,
 });
 
 export const COPILOT_EFFORT_ORDER = Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
@@ -63,6 +64,10 @@ const DSH_SETTING_VALIDATORS = {
   ],
   mode: MODE_VALIDATOR,
   ...TIMEOUT_VALIDATORS,
+  maxThinkingSec: [
+    (value) => Number.isInteger(value) && (value === 0 || (value >= 15 && value <= 600)),
+    '必须为 0 或 15 到 600 之间的整数',
+  ],
 };
 
 const COPILOT_SETTING_VALIDATORS = {
@@ -1322,11 +1327,13 @@ function readYamlLines(filePath) {
 
 function parseYamlLines(content) {
   const lines = [];
-  for (const sourceLine of content.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+  const sourceLines = content.replace(/^\uFEFF/, '').split(/\r?\n/);
+  for (const [sourceIndex, sourceLine] of sourceLines.entries()) {
     const match = sourceLine.match(/^( *)(-[ \t]+)?("(?:\\.|[^"])*"|'(?:''|[^'])*'|[^#:\s][^:]*?):(?:[ \t]+(.*)|$)/);
     if (match) {
       const [, padding, dash, rawKey, rawValue] = match;
       lines.push({
+        sourceIndex,
         indent: padding.length,
         keyIndent: padding.length + (dash?.length || 0),
         sequence: Boolean(dash),
@@ -1336,7 +1343,7 @@ function parseYamlLines(content) {
       });
     } else {
       const dash = sourceLine.match(/^( *)-(?:[ \t]+#.*)?[ \t]*$/);
-      if (dash) lines.push({ indent: dash[1].length, sequence: true });
+      if (dash) lines.push({ sourceIndex, indent: dash[1].length, sequence: true });
     }
   }
   return lines;
@@ -1353,44 +1360,180 @@ function dshDesktopProviders(desktop) {
   return yamlMap(yamlMap(config?.children ?? []).get('providers')?.children ?? []);
 }
 
-function dshFlowEffortKeys(value = '') {
-  if (!value.startsWith('{')) return [];
-  const keys = [];
+function yamlFlowMap(value = '') {
+  if (!value.startsWith('{')) return null;
+  const entries = new Map();
   let depth = 0;
   let start = 1;
   for (const { 0: token, index } of value.matchAll(/"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[{}\[\],]/g)) {
     if (depth === 1 && (token === ',' || token === '}')) {
-      const key = value.slice(start, index).trim().match(/^("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[\w-]+)\s*(?::|$)/)?.[1];
-      if (key) keys.push(yamlScalar(key));
-      if (token === '}') return /^\s*(?:#.*)?$/.test(value.slice(index + 1)) ? keys : [];
+      const entry = value.slice(start, index).trimEnd();
+      const key = entry.match(/^(\s*)("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[\w-]+)\s*(?::|$)/);
+      if (key) {
+        const [, padding, name] = key;
+        entries.set(yamlScalar(name), { start: start + padding.length + name.length, end: start + entry.length });
+      }
+      if (token === '}') return /^\s*(?:#.*)?$/.test(value.slice(index + 1)) ? { entries, end: index } : null;
       start = index + 1;
     }
     if (token === '{' || token === '[') depth += 1;
     if (token === '}' || token === ']') depth -= 1;
   }
-  return [];
+  return null;
 }
 
 function dshDeclaredEfforts(model) {
   const node = model?.get('reasoningEfforts');
   if (!node) return [];
-  const entries = node.value ? new Set(dshFlowEffortKeys(node.rawValue)) : yamlMap(node.children);
+  const entries = node.value ? (yamlFlowMap(node.rawValue)?.entries ?? new Map()) : yamlMap(node.children);
   return DSH_EFFORT_ORDER.filter((key) => entries.has(key));
 }
 
-export function readDshDeclaredEfforts(llmYaml, providerId, modelId) {
+function dshReasoningDisabled(model) {
+  return /^false(?:[ \t]+#.*)?[ \t]*$/i.test(model?.get('reasoningEfforts')?.rawValue ?? '');
+}
+
+function findDshOverlayModel(llmYaml, providerId, modelId) {
   const providers = dshDesktopProviders(yamlSequence(parseYamlLines(llmYaml)));
   const provider = yamlMap(providers.get(providerId)?.children ?? []);
   const models = yamlSequence(provider.get('models')?.children ?? []);
-  return dshDeclaredEfforts(models.find((model) => model.get('id')?.value === modelId));
+  return { provider, model: models.find((model) => model.get('id')?.value === modelId) };
+}
+
+export function readDshDeclaredEfforts(llmYaml, providerId, modelId) {
+  return dshDeclaredEfforts(findDshOverlayModel(llmYaml, providerId, modelId).model);
+}
+
+function dshThinkingFormat(provider, model, baseURL) {
+  if (/qwen|dashscope|qianwen/i.test(`${provider} ${baseURL}`)) return 'qwen';
+  if (/glm|zai|zhipu/i.test(`${provider} ${model}`)) return 'zai';
+  if (/deepseek/i.test(model)) return 'deepseek';
+  return 'qwen-chat-template';
+}
+
+function fillDshModelMaps(llmYaml, model, effort, thinkingFormat, newline) {
+  // Keep the channel text intact outside the target model, including comments and environment references.
+  const lines = llmYaml.match(/[^\n]*\n|[^\n]+$/g);
+  const id = model.get('id');
+  const newBlocks = [];
+  const addAfter = (index, indent, fields) => {
+    if (!lines[index].endsWith('\n')) lines[index] += newline;
+    lines[index] += fields.map((field) => ' '.repeat(indent) + field + newline).join('');
+  };
+
+  const setScalar = (node, value) => {
+    const rawValue = node.rawValue ?? '';
+    const line = lines[node.sourceIndex].replace(/\r?\n$/, '');
+    const prefix = line.slice(0, line.length - rawValue.length).trimEnd();
+    const suffix = rawValue.replace(/^(?:"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^#].*?(?=[ \t]+#|$))/, '');
+    lines[node.sourceIndex] = prefix + (value ? ' ' + value : '') + (suffix.startsWith('#') ? ' ' : '') + suffix + newline;
+    lines.fill('', node.sourceIndex + 1, (node.children.at(-1)?.sourceIndex ?? node.sourceIndex) + 1);
+  };
+
+  const enabledEffort = effort === 'off' ? 'low' : effort;
+  for (const [key, fields] of [
+    ['reasoningEfforts', { off: 'null', [enabledEffort]: enabledEffort }],
+    ['compat', { supportsDeveloperRole: 'false', thinkingFormat }],
+  ]) {
+    const node = model.get(key);
+    if (!node) {
+      newBlocks.push(`${key}:`, ...Object.entries(fields).map(([name, value]) => `  ${name}: ${value}`));
+      continue;
+    }
+
+    const flow = node.value ? yamlFlowMap(node.rawValue) : null;
+    const children = yamlMap(node.children);
+    if (node.value ? !flow : node.children.length > 0 && !children.size) {
+      setScalar(node, '');
+      addAfter(node.sourceIndex, node.indent + 2,
+        Object.entries(fields).map(([name, value]) => `${name}: ${value}`));
+      continue;
+    }
+    const missing = Object.entries(fields)
+      .filter(([name]) => !(flow?.entries ?? children).has(name))
+      .map(([name, value]) => `${name}: ${value}`);
+    if (flow) {
+      let line = lines[node.sourceIndex];
+      const valueOffset = line.replace(/\r?\n$/, '').length - node.rawValue.length;
+      if (missing.length) {
+        const prefix = node.rawValue.slice(0, flow.end).trimEnd();
+        const offset = valueOffset + prefix.length;
+        const separator = /[{,]$/.test(prefix) ? '' : ',';
+        const spacing = prefix.length === flow.end ? ' ' : '';
+        line = line.slice(0, offset) + separator + ' ' + missing.join(', ') + spacing + line.slice(offset);
+      }
+      const off = key === 'reasoningEfforts' && flow.entries.get('off');
+      if (off && !/^:\s*null$/i.test(node.rawValue.slice(off.start, off.end))) {
+        line = line.slice(0, valueOffset + off.start) + ': null' + line.slice(valueOffset + off.end);
+      }
+      lines[node.sourceIndex] = line;
+    } else {
+      const off = key === 'reasoningEfforts' && children.get('off');
+      if (off && !/^null(?:[ \t]+#.*)?[ \t]*$/i.test(off.rawValue ?? '')) setScalar(off, 'null');
+      if (missing.length) addAfter(node.sourceIndex, children.values().next().value?.indent ?? node.indent + 2, missing);
+    }
+  }
+
+  if (newBlocks.length) addAfter(id.sourceIndex, id.keyIndent, newBlocks);
+  return lines.join('');
+}
+
+export function buildDshOverlayYaml({ llmYaml = '', provider, model, reasoningEffort = 'off' }) {
+  const official = DSH_OFFICIAL_PROVIDERS.has(provider);
+  const allowed = official ? DSH_OFFICIAL_EFFORTS : DSH_EFFORT_ORDER;
+  const candidate = typeof reasoningEffort === 'string' ? reasoningEffort.trim() : '';
+  let effectiveEffort = allowed.includes(candidate) ? candidate : 'off';
+  const newline = llmYaml.match(/\r?\n/)?.[0] ?? '\n';
+  const patches = [];
+
+  if (llmYaml.trim()) patches.push(llmYaml);
+  if (official) {
+    const thinking = effectiveEffort === 'off' ? 'disabled' : 'enabled';
+    for (const [id, plugin] of [
+      ['llm-deepseek', 'dsh-llm-deepseek-api-key'],
+      ['llm-deepseek-account', 'dsh-llm-deepseek-account'],
+    ]) {
+      patches.push([
+        `- id: ${id}`,
+        `  name: "@deepseek-ai/${plugin}"`,
+        '  config:',
+        `    thinking: ${thinking}`,
+        `    reasoningEffort: ${effectiveEffort}`,
+      ].join(newline));
+    }
+  } else {
+    const target = findDshOverlayModel(llmYaml, provider, model);
+    if (dshReasoningDisabled(target.model)) {
+      effectiveEffort = '';
+    } else if (target.model) {
+      const format = dshThinkingFormat(provider, model, target.provider.get('baseURL')?.value ?? '');
+      patches[0] = fillDshModelMaps(llmYaml, target.model, effectiveEffort, format, newline);
+    }
+  }
+
+  const agent = [
+    '- id: agent-default-model',
+    '  name: "@deepseek-ai/dsh-agent-default-model"',
+    '  config:',
+    `    provider: ${JSON.stringify(provider)}`,
+    `    model: ${JSON.stringify(model)}`,
+  ];
+  if (effectiveEffort) agent.push(`    reasoningEffort: ${JSON.stringify(effectiveEffort)}`);
+  patches.push(agent.join(newline));
+  return patches.map((patch) => patch.endsWith('\n') ? patch : patch + newline).join('');
 }
 
 function dshCatalogModel(provider, id, name = id, model) {
   const official = DSH_OFFICIAL_PROVIDERS.has(provider);
-  const efforts = official ? [...DSH_OFFICIAL_EFFORTS] : dshDeclaredEfforts(model);
+  if (!official && dshReasoningDisabled(model)) {
+    return { id, name, reasoningSupported: false, efforts: [], defaultEffort: null };
+  }
+
+  const declared = official ? [] : dshDeclaredEfforts(model);
+  const efforts = declared.length ? [...new Set(['off', ...declared])] : [...DSH_OFFICIAL_EFFORTS];
   return {
-    id, name, reasoningSupported: efforts.length > 0, efforts,
-    defaultEffort: efforts.includes('high') ? 'high' : (efforts[0] ?? null),
+    id, name, reasoningSupported: true, efforts,
+    defaultEffort: efforts.includes('high') ? 'high' : declared[0],
   };
 }
 
@@ -1444,36 +1587,162 @@ export function readDshCatalog(dshHome) {
 const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PEAK_WINDOWS = [[9, 12], [14, 18]];
-const HOLIDAY_RANGES = [
-  ['2026-01-01', '2026-01-03'],
-  ['2026-02-15', '2026-02-23'],
-  ['2026-04-04', '2026-04-06'],
-  ['2026-05-01', '2026-05-05'],
-  ['2026-06-19', '2026-06-21'],
-  ['2026-09-25', '2026-09-27'],
-  ['2026-10-01', '2026-10-07'],
-];
+const OFFICIAL_HOLIDAY_RANGES_BY_YEAR = {
+  2026: [
+    ['2026-01-01', '2026-01-03'],
+    ['2026-02-15', '2026-02-23'],
+    ['2026-04-04', '2026-04-06'],
+    ['2026-05-01', '2026-05-05'],
+    ['2026-06-19', '2026-06-21'],
+    ['2026-09-25', '2026-09-27'],
+    ['2026-10-01', '2026-10-07'],
+  ],
+  2027: [
+    ['2027-01-01', '2027-01-03'],
+    ['2027-02-05', '2027-02-13'],
+    ['2027-04-03', '2027-04-05'],
+    ['2027-05-01', '2027-05-05'],
+    ['2027-06-09', '2027-06-09'],
+    ['2027-09-15', '2027-09-15'],
+    ['2027-10-01', '2027-10-07'],
+  ],
+};
+const VERIFIED_LUNAR_FESTIVALS = {
+  2028: { spring: '2028-01-26', dragonBoat: '2028-05-28', midAutumn: '2028-10-03' },
+  2029: { spring: '2029-02-13', dragonBoat: '2029-06-16', midAutumn: '2029-09-22' },
+  2030: { spring: '2030-02-03', dragonBoat: '2030-06-05', midAutumn: '2030-09-12' },
+  2031: { spring: '2031-01-23', dragonBoat: '2031-06-24', midAutumn: '2031-10-01' },
+  2032: { spring: '2032-02-11', dragonBoat: '2032-06-12', midAutumn: '2032-09-19' },
+  2033: { spring: '2033-01-31', dragonBoat: '2033-06-01', midAutumn: '2033-09-08' },
+  2034: { spring: '2034-02-19', dragonBoat: '2034-06-20', midAutumn: '2034-09-27' },
+  2035: { spring: '2035-02-08', dragonBoat: '2035-06-10', midAutumn: '2035-09-16' },
+};
+const chineseCalendar = new Intl.DateTimeFormat('en-u-ca-chinese', {
+  timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric',
+});
+const estimatedLunarFestivalsByYear = new Map();
+const ISO_DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
-function valleyDayReason(date) {
-  const day = date.toISOString().slice(0, 10);
-  if (HOLIDAY_RANGES.some(([start, end]) => day >= start && day <= end)) return '法定节假日全天谷价';
+function isIsoDay(day) {
+  if (typeof day !== 'string' || !ISO_DAY_PATTERN.test(day)) return false;
+  const date = new Date(day);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day;
+}
+
+function normalizeHolidayRanges(entries) {
+  if (!Array.isArray(entries)) return [];
+  const ranges = [];
+  for (const entry of entries) {
+    const range = typeof entry === 'string' ? [entry, entry] : entry;
+    if (!Array.isArray(range) || range.length !== 2) continue;
+    const [start, end] = range;
+    if (isIsoDay(start) && isIsoDay(end) && start <= end) ranges.push([start, end]);
+  }
+  return ranges;
+}
+
+function readCustomHolidayRanges(dataDir) {
+  if (!dataDir) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(dataDir, 'holidays.json'), 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return Object.fromEntries(Object.entries(parsed)
+      .filter(([year]) => /^\d{4}$/.test(year))
+      .map(([year, entries]) => [year, normalizeHolidayRanges(entries)])
+      .filter(([, ranges]) => ranges.length > 0));
+  } catch {
+    return null;
+  }
+}
+
+function formatIsoYear(year) {
+  if (year >= 0 && year <= 9999) return String(year).padStart(4, '0');
+  return `${year < 0 ? '-' : '+'}${String(Math.abs(year)).padStart(6, '0')}`;
+}
+
+function shiftIsoDay(day, offset) {
+  const millis = Date.parse(`${day}T00:00:00Z`) + offset * DAY_MS;
+  return new Date(millis).toISOString().split('T')[0];
+}
+
+function getQingmingDate(year) {
+  const y = year % 100;
+  const day = year >= 2000 && year <= 2099
+    ? Math.floor(y * 0.2422 + 4.81) - Math.floor(y / 4)
+    : 5;
+  return `${formatIsoYear(year)}-04-${String(day).padStart(2, '0')}`;
+}
+
+function findLunarFestival(year, start, end, lunarMonth, lunarDay) {
+  const startMs = Date.parse(`${year}-${start}T00:00:00Z`);
+  const endMs = Date.parse(`${year}-${end}T00:00:00Z`);
+  for (let millis = startMs; millis <= endMs; millis += DAY_MS) {
+    const date = new Date(millis);
+    const parts = chineseCalendar.formatToParts(date);
+    const month = parts.find(({ type }) => type === 'month')?.value;
+    const day = parts.find(({ type }) => type === 'day')?.value;
+    // Leap months have a "bis" suffix and do not match the regular month.
+    if (month === lunarMonth && day === lunarDay) return date.toISOString().split('T')[0];
+  }
+  return null;
+}
+
+function estimateLunarFestivals(year) {
+  if (!estimatedLunarFestivalsByYear.has(year)) {
+    estimatedLunarFestivalsByYear.set(year, {
+      spring: findLunarFestival(year, '01-15', '02-25', '1', '1'),
+      dragonBoat: findLunarFestival(year, '05-20', '06-30', '5', '5'),
+      midAutumn: findLunarFestival(year, '09-01', '10-15', '8', '15'),
+    });
+  }
+  return estimatedLunarFestivalsByYear.get(year);
+}
+
+export function getChineseHolidaySchedule(year, customHolidays) {
+  const yearNumber = Number(year);
+  const isoYear = formatIsoYear(yearNumber);
+  const customRanges = normalizeHolidayRanges(customHolidays?.[isoYear]);
+  if (customRanges.length > 0) return { ranges: customRanges, source: 'custom' };
+
+  const officialRanges = OFFICIAL_HOLIDAY_RANGES_BY_YEAR[isoYear];
+  if (officialRanges) return { ranges: officialRanges.map(([start, end]) => [start, end]), source: 'official' };
+
+  const { spring, dragonBoat, midAutumn } = VERIFIED_LUNAR_FESTIVALS[isoYear] ?? estimateLunarFestivals(isoYear);
+  const qingming = getQingmingDate(yearNumber);
+  const ranges = [[`${isoYear}-01-01`, `${isoYear}-01-01`]];
+  if (spring) ranges.push([shiftIsoDay(spring, -1), shiftIsoDay(spring, 6)]);
+  ranges.push([qingming, qingming], [`${isoYear}-05-01`, `${isoYear}-05-05`]);
+  if (dragonBoat) ranges.push([dragonBoat, dragonBoat]);
+  if (midAutumn) ranges.push([midAutumn, midAutumn]);
+  ranges.push([`${isoYear}-10-01`, `${isoYear}-10-07`]);
+  return { ranges, source: 'estimated' };
+}
+
+function valleyDayReason(date, customHolidays) {
+  const day = date.toISOString().split('T')[0];
+  const { ranges, source } = getChineseHolidaySchedule(date.getUTCFullYear(), customHolidays);
+  if (ranges.some(([start, end]) => day >= start && day <= end)) {
+    return source === 'estimated' ? '法定节假日全天谷价（历法推算）' : '法定节假日全天谷价';
+  }
   return [0, 6].includes(date.getUTCDay()) ? '周末全天谷价' : null;
 }
 
-export function getDeepSeekPricingTier(nowMs = Date.now()) {
+export function getDeepSeekPricingTier(nowMs = Date.now(), { customHolidays } = {}) {
   // Shift to Beijing wall-clock time, then use UTC getters to avoid the host time zone.
   const beijingTime = new Date(nowMs + BEIJING_OFFSET_MS);
   const hour = beijingTime.getUTCHours();
   let dayStart = Math.floor(beijingTime.getTime() / DAY_MS) * DAY_MS;
-  const dayReason = Number.isFinite(dayStart) ? valleyDayReason(beijingTime) : null;
+  const dayReason = Number.isFinite(dayStart) ? valleyDayReason(beijingTime, customHolidays) : null;
   const window = dayReason ? undefined : PEAK_WINDOWS.find(([start, end]) => hour >= start && hour < end);
   const isPeak = Boolean(window);
   let nextHour = window?.[1] ?? (dayReason ? undefined : PEAK_WINDOWS.find(([start]) => start > hour)?.[0]);
-  while (nextHour === undefined && Number.isFinite(dayStart)) {
+  let daysAhead = 0;
+  while (nextHour === undefined && Number.isFinite(dayStart) && daysAhead < 60) {
     dayStart += DAY_MS;
+    daysAhead += 1;
     const nextDay = new Date(dayStart);
     if (!Number.isFinite(nextDay.getTime())) break;
-    if (!valleyDayReason(nextDay)) nextHour = PEAK_WINDOWS[0][0];
+    if (!valleyDayReason(nextDay, customHolidays)) nextHour = PEAK_WINDOWS[0][0];
   }
   const nextChange = new Date(dayStart + nextHour * 60 * 60 * 1000 - BEIJING_OFFSET_MS);
   return {
@@ -1496,6 +1765,7 @@ function dshUsageDataDir(value) {
 export function readDshUsage(dshHome, dataDir) {
   const home = resolveDshHome(dshHome);
   const ledger = readDshLedger(home);
+  const dir = dshUsageDataDir(dataDir);
   const accounting = ledger?.accounting;
   const currency = accounting?.books?.[accounting.active]?.currency;
   const balance = Number.isFinite(ledger?.lastBalance) ? ledger.lastBalance : null;
@@ -1507,11 +1777,10 @@ export function readDshUsage(dshHome, dataDir) {
     todayUsage,
     date: typeof ledger?.date === 'string' && ledger.date.trim() ? ledger.date.trim() : null,
     recentModels: [...new Set(dshModelEvents(ledger).slice(-10).reverse().map(({ model }) => model).filter(Boolean))],
-    pricingTier: getDeepSeekPricingTier(),
+    pricingTier: getDeepSeekPricingTier(Date.now(), { customHolidays: readCustomHolidayRanges(dir) }),
     source: 'local-ledger',
     warning: null,
   };
-  const dir = dshUsageDataDir(dataDir);
   if (!dir) return local;
   try {
     const cache = JSON.parse(fs.readFileSync(path.join(dir, DSH_USAGE_CACHE_FILE), 'utf8'));
@@ -1632,8 +1901,8 @@ export async function refreshDshUsage(dshHome, dataDir) {
     if (credentials.token) live = await readDshAccountBalance(credentials).catch(() => null);
     if (!live && credentials.apiKey) live = await readDshApiBalance(credentials.apiKey).catch(() => null);
 
+    const local = readDshUsage(home, dataDir);
     if (live) {
-      const local = readDshUsage(home);
       const updatedAt = new Date().toISOString();
       const dir = dshUsageDataDir(dataDir);
       if (dir) {
@@ -1643,9 +1912,8 @@ export async function refreshDshUsage(dshHome, dataDir) {
           // The fresh balance can still be shown if the cache is unavailable.
         }
       }
-      return { ...local, ...live, ledgerCurrency: local.currency, available: true, updatedAt, balanceUpdatedAt: updatedAt };
+      return { ...local, ...live, ledgerCurrency: local.ledgerCurrency ?? local.currency, available: true, updatedAt, balanceUpdatedAt: updatedAt };
     }
-    const local = readDshUsage(home, dataDir);
     const sourceLabel = local.source === 'cached-live' ? '上次实时余额' : '本地账本';
     const warning = credentials.token || credentials.apiKey
       ? `实时余额刷新失败，登录态可能已过期或网络不可用。已显示${sourceLabel}。`
@@ -2028,15 +2296,17 @@ export function readLocalSessionQuota(codexHome) {
 const CLI_PROBE_TIMEOUT_MS = 5000;
 const CLI_MISS_CACHE_MS = 30_000;
 const CLI_PROBE_OPTIONS = { encoding: 'utf8', windowsHide: true, timeout: CLI_PROBE_TIMEOUT_MS };
+const WIN_CLI_EXTS = ['.exe', '.com', '.cmd', '.bat'];
 
 let cachedCodexBinary = null;
 let cachedDshBinary = null;
 let cachedCopilotBinary = null;
+let lastCodexBinOverride;
 let codexLastMissingAt = -Infinity;
 let dshLastMissingAt = -Infinity;
 let copilotLastMissingAt = -Infinity;
 
-function isCliFile(file) {
+function isRegularFile(file) {
   try {
     return Boolean(file && fs.statSync(file, { throwIfNoEntry: false })?.isFile());
   } catch {
@@ -2052,21 +2322,39 @@ function isWindowsExe(file) {
   return process.platform === 'win32' && /\.exe$/i.test(String(file || ''));
 }
 
+function isCliFile(file, platform = process.platform) {
+  return typeof file === 'string' && isRegularFile(file) &&
+    (platform !== 'win32' || WIN_CLI_EXTS.includes(path.extname(file).toLowerCase()));
+}
+
+export function resolveCliCandidate(file, platform = process.platform) {
+  if (isCliFile(file, platform)) return file;
+  if (platform !== 'win32' || typeof file !== 'string' || !file) return null;
+
+  const ext = path.extname(file);
+  if (WIN_CLI_EXTS.includes(ext.toLowerCase())) return null;
+  const stem = file.slice(0, file.length - ext.length);
+  return WIN_CLI_EXTS.map((suffix) => stem + suffix)
+    .find((candidate) => isCliFile(candidate, platform)) ?? null;
+}
+
+export function pickCliCandidate(candidates, platform = process.platform) {
+  const matches = candidates.filter((file) => isCliFile(file, platform));
+  if (platform !== 'win32') return matches[0] ?? null;
+
+  const priority = (file) => WIN_CLI_EXTS.indexOf(path.extname(file).toLowerCase());
+  return matches.sort((a, b) => priority(a) - priority(b))[0] ?? null;
+}
+
 function findCliCandidatesOnPath(name) {
   const command = process.platform === 'win32' ? 'where.exe' : 'which';
   const result = spawnSync(command, [name], CLI_PROBE_OPTIONS);
   if (result.status !== 0) return [];
-  return result.stdout.split(/\r?\n/).map((line) => line.trim()).filter(isCliFile);
+  return result.stdout.split(/\r?\n/).map((line) => line.trim()).filter((file) => isCliFile(file));
 }
 
-function findCliOnPath(name, { preferExe = false } = {}) {
-  const candidates = findCliCandidatesOnPath(name);
-  if (!candidates.length) return null;
-  if (preferExe && process.platform === 'win32') {
-    const exe = candidates.find(isWindowsExe);
-    if (exe) return exe;
-  }
-  return candidates[0];
+function findCliOnPath(name) {
+  return pickCliCandidate(findCliCandidatesOnPath(name));
 }
 
 function findWindowsCodexAppxExe() {
@@ -2110,52 +2398,36 @@ function findWindowsCodexAppxExe() {
 }
 
 export function pickPreferredCodexCandidate(candidates = []) {
-  const valid = candidates.filter(isCliFile);
-  if (!valid.length) return null;
-  if (process.platform === 'win32') {
-    const exe = valid.find(isWindowsExe);
-    if (exe) return exe;
-  }
-  return valid[0];
+  return pickCliCandidate(candidates);
 }
 
 export function findCodexBinary() {
-  if (isCliFile(process.env.CODEX_BIN)) return process.env.CODEX_BIN;
+  const override = process.env.CODEX_BIN;
+  if (override !== lastCodexBinOverride) {
+    lastCodexBinOverride = override;
+    cachedCodexBinary = null;
+    codexLastMissingAt = -Infinity;
+  }
+  const overrideBinary = resolveCliCandidate(override);
+  if (overrideBinary) {
+    codexLastMissingAt = -Infinity;
+    return overrideBinary;
+  }
   if (isCliFile(cachedCodexBinary)) return cachedCodexBinary;
   if (Date.now() - codexLastMissingAt < CLI_MISS_CACHE_MS) return null;
 
-  const pathCandidates = findCliCandidatesOnPath('codex');
-  if (process.platform === 'win32') {
-    // Windows 下优先原生 codex.exe（PATH -> MSIX 桌面版），避免命中 npm codex.cmd 时 spawn 报 EINVAL
-    const exeOnPath = pathCandidates.find(isWindowsExe);
-    if (exeOnPath) {
-      cachedCodexBinary = exeOnPath;
-      return exeOnPath;
-    }
-    const appxExe = findWindowsCodexAppxExe();
-    if (appxExe) {
-      cachedCodexBinary = appxExe;
-      return appxExe;
-    }
-    if (pathCandidates.length) {
-      // 若 PATH 上有 npm 的 codex / codex.cmd，优先挑 .cmd 以便通过 cmd.exe 包装启动
-      cachedCodexBinary = pathCandidates.find(isWindowsBatch) || pathCandidates[0];
-      return cachedCodexBinary;
-    }
-    if (process.env.APPDATA) {
-      const npmBin = path.join(process.env.APPDATA, 'npm', 'codex.cmd');
-      if (isCliFile(npmBin)) {
-        cachedCodexBinary = npmBin;
-        return npmBin;
-      }
-    }
-  } else if (pathCandidates.length) {
-    cachedCodexBinary = pathCandidates[0];
-    return cachedCodexBinary;
+  const pathCandidate = pickPreferredCodexCandidate(findCliCandidatesOnPath('codex'));
+  if (process.platform === 'win32' && !isWindowsExe(pathCandidate)) {
+    cachedCodexBinary = findWindowsCodexAppxExe() ?? pathCandidate;
+  } else {
+    cachedCodexBinary = pathCandidate;
   }
-
-  codexLastMissingAt = Date.now();
-  return null;
+  if (!cachedCodexBinary && process.env.APPDATA) {
+    const npmName = process.platform === 'win32' ? 'codex' : 'codex.cmd';
+    cachedCodexBinary = resolveCliCandidate(path.join(process.env.APPDATA, 'npm', npmName));
+  }
+  if (!cachedCodexBinary) codexLastMissingAt = Date.now();
+  return cachedCodexBinary;
 }
 
 export function resolveCopilotHome(explicitHome) {
@@ -2167,7 +2439,8 @@ export function findCopilotBinary() {
   if (isCliFile(cachedCopilotBinary)) return cachedCopilotBinary;
   if (Date.now() - copilotLastMissingAt < CLI_MISS_CACHE_MS) return null;
 
-  cachedCopilotBinary = findCliOnPath('copilot', { preferExe: true });
+  const pathCandidates = findCliCandidatesOnPath('copilot');
+  cachedCopilotBinary = pathCandidates.find(isWindowsExe) ?? pathCandidates[0] ?? null;
   if (!cachedCopilotBinary && process.platform === 'win32' && process.env.LOCALAPPDATA) {
     const candidate = path.join(process.env.LOCALAPPDATA, 'GitHubCopilotCLI', 'copilot.exe');
     if (isCliFile(candidate)) cachedCopilotBinary = candidate;
@@ -2204,11 +2477,12 @@ function findWindowsDshBinary() {
   const programs = LOCALAPPDATA && path.join(LOCALAPPDATA, 'Programs');
   return [programs, ProgramFiles, ProgramW6432].filter(Boolean)
     .map((root) => path.join(root, 'DeepSeek Harness', cliPath))
-    .find(isCliFile) ?? null;
+    .find((file) => isCliFile(file)) ?? null;
 }
 
 function findDshBinary() {
-  if (isCliFile(process.env.DSH_CLI_PATH)) return process.env.DSH_CLI_PATH;
+  const overrideBinary = resolveCliCandidate(process.env.DSH_CLI_PATH);
+  if (overrideBinary) return overrideBinary;
   if (isCliFile(cachedDshBinary)) return cachedDshBinary;
   if (Date.now() - dshLastMissingAt < CLI_MISS_CACHE_MS) return null;
 
@@ -2352,17 +2626,60 @@ function spawnCliProcess(exe, args, options = {}) {
   return spawn(exe, args, { ...rest, env });
 }
 
+export function resolveCodexAppServerSpawn(
+  exe,
+  baseEnv = process.env,
+  { platform = process.platform, execPath = process.execPath } = {},
+) {
+  const ext = path.extname(exe).toLowerCase();
+  if (platform !== 'win32' || (ext !== '.cmd' && ext !== '.bat')) {
+    return {
+      command: exe,
+      args: ['app-server'],
+      env: { ...baseEnv },
+      windowsVerbatimArguments: false,
+      mode: 'direct',
+    };
+  }
+
+  const codexJs = path.join(path.dirname(exe), 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+  if (isRegularFile(codexJs)) {
+    return {
+      command: execPath,
+      args: [codexJs, 'app-server'],
+      env: { ...baseEnv },
+      windowsVerbatimArguments: false,
+      mode: 'node-script',
+    };
+  }
+
+  if (/[\r\n\0"]/.test(exe)) {
+    throw new Error('Codex 批处理文件路径包含无效字符');
+  }
+
+  // Expand the batch path inside quotes while keeping the command text fixed.
+  return {
+    command: baseEnv.ComSpec || baseEnv.COMSPEC || 'cmd.exe',
+    args: ['/d', '/v:off', '/s', '/c', '""%AGENT_DESK_CODEX_BIN%" app-server"'],
+    env: { ...baseEnv, AGENT_DESK_CODEX_BIN: exe },
+    windowsVerbatimArguments: true,
+    mode: 'cmd-wrapper',
+  };
+}
+
 async function queryCodexQuotaViaAppServer(codexHome) {
   const exe = findCodexBinary();
   if (!exe) {
-    throw new Error('未找到本机 codex.exe');
+    throw new Error('未找到本机 Codex CLI');
   }
 
+  const launch = resolveCodexAppServerSpawn(exe, { ...resolveWindowsProxyEnv(process.env), CODEX_HOME: codexHome });
   return new Promise((resolve, reject) => {
-    const child = spawnCliProcess(exe, ['app-server'], {
+    const child = spawn(launch.command, launch.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      env: { ...resolveWindowsProxyEnv(process.env), CODEX_HOME: codexHome },
+      windowsVerbatimArguments: launch.windowsVerbatimArguments,
+      env: launch.env,
     });
 
     let settled = false;
@@ -2387,6 +2704,7 @@ async function queryCodexQuotaViaAppServer(codexHome) {
     }, LIVE_RPC_TIMEOUT_MS);
 
     child.on('error', (err) => finish(err));
+    child.stdin.on('error', (err) => finish(err));
     child.on('exit', (code) => {
       if (!settled) finish(new Error(`codex app-server 提前退出（code=${code}）`));
     });
@@ -2448,7 +2766,7 @@ async function queryCodexQuotaViaAppServer(codexHome) {
       id: 1,
       method: 'initialize',
       params: {
-        clientInfo: { name: 'antigravity-agent-desk', version: '1.4.0' },
+        clientInfo: { name: 'antigravity-agent-desk', version: '1.4.1' },
         capabilities: {},
       },
     });

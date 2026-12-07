@@ -47,7 +47,11 @@ powershell -ExecutionPolicy Bypass -File (Join-Path $HOME ".gemini/config/plugin
 
 ## 5. 委派给 DSH（DeepSeek / Qwen）子代理（简单重复并发副手 · 峰谷弹性分流）
 
-当需要处理简单、独立、可并发的重复性任务（或用户指定 DeepSeek / DSH / 千问），且面板中 `dsh.enabled` 为开启状态时，使用 `~/.gemini/config/plugins/antigravity-agent-desk/scripts/run-dsh-agent.ps1`。脚本读取面板的渠道、模型、权限和双超时设置，并通过 `--patch` 注入 `desktop/cordis.patch.yml` 中配置的自定义渠道；默认保持 2–4 路短生命周期并发、即用即消。北京时间谷价半价时段（工作日 `12:00–14:00`、`18:00–次日 09:00` 及周末/法定节假日全天）可积极分流批量简单重复活、常规文档与轻量单测；峰价时段（工作日 `09:00–12:00`、`14:00–18:00`）克制调用，仅用于短平快只读摸底。
+当需要处理简单、独立、可并发的重复性任务（或用户指定 DeepSeek / DSH / 千问），且面板中 `dsh.enabled` 为开启状态时，使用 `~/.gemini/config/plugins/antigravity-agent-desk/scripts/run-dsh-agent.ps1`。脚本读取面板的渠道、模型、推理强度、权限、双超时和思考熔断设置，并通过 `--patch` 注入 `desktop/cordis.patch.yml` 中配置的自定义渠道；默认保持 2–4 路短生命周期并发、即用即消。北京时间谷价半价时段（工作日 `12:00–14:00`、`18:00–次日 09:00` 及周末/法定节假日全天）可积极分流批量简单重复活、常规文档与轻量单测；峰价时段（工作日 `09:00–12:00`、`14:00–18:00`）克制调用，仅用于短平快只读摸底。
+
+日常独立任务默认使用 `off`。由主控完成分析、拆解和决策，任务书给出明确可执行的动作。Codex 额度不足且 DSH 需要接手推理任务时，先拆成 2–4 个小步骤，再使用 `low`。显式传入 `-ReasoningEffort` 优先于面板档位，临时配置将所选档位应用到 DeepSeek 官方 API Key、账号渠道和 Qwen、GLM 等支持思考的模型。
+
+单轮持续思考超限时，脚本会终止进程树并返回 `125`。面板默认阈值为 60 秒，设为 `0` 可关闭熔断。收到 `125` 后，将任务拆小并用 `-ReasoningEffort off` 重新委派。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File (Join-Path $HOME ".gemini/config/plugins/antigravity-agent-desk/scripts/run-dsh-agent.ps1") `
@@ -61,6 +65,7 @@ powershell -ExecutionPolicy Bypass -File (Join-Path $HOME ".gemini/config/plugin
 - `-Model deepseek-flash` / `-Model qwen3.8-flash` / `-Model qwen3.7-plus` 等
 - `-Mode read-only` 或 `-Mode workspace-write`
 - `-ReasoningEffort off|low|high|max`
+- `-MaxThinkingSec 60`（单轮思考熔断阈值，`0` 关闭）
 - `-TimeoutSec 240` / `-MaxTotalTimeoutSec 1800`
 - `-SessionId <id>`（续聊）
 

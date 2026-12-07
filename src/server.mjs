@@ -90,10 +90,11 @@ function summarizeState(state) {
     : `${dshUsage.currency === 'CNY' ? '¥' : `${dshUsage.currency} `}${dshUsage.balance.toFixed(2)}`;
   const codexTimeouts = `静默 ${settings.timeoutSec}s / 兜底 ${settings.maxTotalTimeoutSec}s`;
   const codexSpeed = settings.fastMode ? ' · ⚡极速' : '';
-  const dshTimeouts = `静默 ${dsh.timeoutSec}s / 兜底 ${dsh.maxTotalTimeoutSec}s`;
+  const thinkingLimit = dsh.maxThinkingSec === 0 ? '关闭' : `${dsh.maxThinkingSec}s`;
+  const dshTimeouts = `静默 ${dsh.timeoutSec}s / 兜底 ${dsh.maxTotalTimeoutSec}s / 思考熔断 ${thinkingLimit}`;
   const dshModel = dshCatalog?.providers.find(({ id }) => id === dsh.provider)?.models.find(({ id }) => id === dsh.model);
-  const dshEffort = DSH_OFFICIAL_PROVIDERS.has(dsh.provider) || dshModel?.reasoningSupported
-    ? `${dsh.reasoningEffort} · ` : '';
+  const dshEffort = DSH_OFFICIAL_PROVIDERS.has(dsh.provider) || dshModel?.reasoningSupported !== false
+    ? dsh.reasoningEffort : '不支持思考';
 
   const copilotStatus = copilot.enabled ? '开启' : '已停用';
   const copilotTimeouts = `静默 ${copilot.timeoutSec}s / 兜底 ${copilot.maxTotalTimeoutSec}s`;
@@ -102,14 +103,14 @@ function summarizeState(state) {
   const copilotToday = Number.isFinite(copilotUsage?.todayAiCredits)
     ? `${copilotUsage.todayAiCredits.toFixed(3)} AIC`
     : '0 AIC';
-  return `子代理控制台已打开｜Codex：${switchLabel} (${settings.model} · ${settings.reasoningEffort}${codexSpeed} · ${codexTimeouts})｜5h 余额：${fiveH}｜一周余额：${weekly}｜DSH：${dshStatus} (${dsh.provider}/${dsh.model} · ${dshEffort}${dshTimeouts})｜余额：${dshBalance}｜Copilot：${copilotStatus} (${copilot.model} · ${copilotEffort}${copilotTimeouts})｜今日：${copilotToday}`;
+  return `子代理控制台已打开｜Codex：${switchLabel} (${settings.model} · ${settings.reasoningEffort}${codexSpeed} · ${codexTimeouts})｜5h 余额：${fiveH}｜一周余额：${weekly}｜DSH：${dshStatus} (${dsh.provider}/${dsh.model} · ${dshEffort} · ${dshTimeouts})｜余额：${dshBalance}｜Copilot：${copilotStatus} (${copilot.model} · ${copilotEffort}${copilotTimeouts})｜今日：${copilotToday}`;
 }
 
 const dataDir = ensureDataDir(parseDataDirArg(process.argv.slice(2)));
 
 const server = new McpServer({
   name: 'antigravity-agent-desk',
-  version: '1.4.0',
+  version: '1.4.1',
 });
 
 server.registerResource(
@@ -347,6 +348,8 @@ server.registerTool(
         mode: z.enum(['read-only', 'workspace-write']).optional(),
         timeoutSec: z.number().int().min(30).max(1800).optional(),
         maxTotalTimeoutSec: z.number().int().min(60).max(7200).optional(),
+        maxThinkingSec: z.number().int().refine((value) => value === 0 || (value >= 15 && value <= 600),
+          '必须为 0 或 15 到 600 之间的整数').optional(),
       }).optional(),
       copilot: z.object({
         enabled: z.boolean().optional(),

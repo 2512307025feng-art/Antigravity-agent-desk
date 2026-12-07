@@ -1,7 +1,7 @@
 {
   "name": "antigravity-agent-desk",
   "displayName": "子代理控制台",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Antigravity 三合一子代理控制台，自动探测 Codex、DSH（DeepSeek / Qwen）与 GitHub Copilot CLI。可独立启停代理、配置模型、推理强度、权限与双超时，查看 Codex 5h/一周额度、DeepSeek 余额与 Copilot 额度及本地账本。提供风绫、花月、墨月三套主题及自定义横幅。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
