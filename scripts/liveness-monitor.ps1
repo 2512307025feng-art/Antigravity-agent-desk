@@ -95,6 +95,49 @@ function Get-DeskSessionSnapshot {
         $path = $null
         if ([System.IO.File]::Exists($SessionProbeHintPath)) {
             $path = $SessionProbeHintPath
+        } elseif ($Agent -eq 'dsh' -and $SessionId -cmatch '^[A-Za-z0-9_-]+$') {
+            $dshHome = if (-not [string]::IsNullOrWhiteSpace($env:DSH_HOME)) { $env:DSH_HOME } else { Join-Path $HOME '.dsh' }
+            $candidateIds = @($SessionId)
+            if ($SessionId.StartsWith('session-', [StringComparison]::Ordinal)) {
+                if ($SessionId.Length -gt 8) { $candidateIds += $SessionId.Substring(8) }
+            } else {
+                $candidateIds += "session-$SessionId"
+            }
+
+            $candidates = [System.Collections.Generic.List[string]]::new()
+            if ($Previous.sessionId -eq $SessionId -and [System.IO.File]::Exists($Previous.path)) {
+                $candidates.Add($Previous.path)
+            }
+            $sessions = Join-Path $dshHome 'sessions'
+            $projects = if ([System.IO.Directory]::Exists($sessions)) { [System.IO.Directory]::GetDirectories($sessions) }
+            foreach ($candidateId in $candidateIds) {
+                foreach ($project in $projects) {
+                    $candidates.Add((Join-Path $project "$candidateId/session.v4.jsonl.zstd"))
+                }
+                $candidates.Add((Join-Path $dshHome "storages/session_projcache/sessions/$candidateId.json"))
+            }
+
+            $seen = @{}
+            $primaryPath = $null
+            $totalLength = 0L
+            $maxWriteUtc = [datetime]::MinValue
+            foreach ($candidate in $candidates) {
+                $file = [System.IO.FileInfo]::new($candidate)
+                if ($seen.ContainsKey($file.FullName) -or -not $file.Exists) { continue }
+                $seen[$file.FullName] = $true
+                $totalLength += $file.Length
+                if ($file.LastWriteTimeUtc -gt $maxWriteUtc) { $maxWriteUtc = $file.LastWriteTimeUtc }
+                if (-not $primaryPath -or ($file.Name -eq 'session.v4.jsonl.zstd' -and
+                    [System.IO.Path]::GetFileName($primaryPath) -ne 'session.v4.jsonl.zstd')) {
+                    $primaryPath = $file.FullName
+                }
+            }
+            if ($primaryPath) {
+                return @{
+                    ok = $true; sessionId = $SessionId; path = $primaryPath
+                    length = $totalLength; lastWriteUtc = $maxWriteUtc
+                }
+            }
         } elseif ($SessionId -match '^[A-Za-z0-9_-]+$') {
             if ($Previous.sessionId -eq $SessionId -and [System.IO.File]::Exists($Previous.path)) {
                 $path = $Previous.path
@@ -138,6 +181,22 @@ function Get-DeskSessionSnapshot {
     } catch {
         return @{ ok = $false; error = $_.Exception.Message }
     }
+}
+
+function Test-DeskSessionActivity {
+    param([string]$Agent, [hashtable]$Previous, [hashtable]$Current, [datetime]$StartTimeUtc)
+
+    if (-not ($Previous.ok -and $Current.ok -and $Current.path -and $Previous.sessionId -eq $Current.sessionId)) {
+        return $false
+    }
+    $grew = $Current.length -gt $Previous.length -or $Current.lastWriteUtc -gt $Previous.lastWriteUtc
+    if ($Previous.path -eq $Current.path) { return $grew }
+    if ($Agent -eq 'dsh') {
+        if ($Previous.path -and $grew) { return $true }
+        $freshSince = if ($StartTimeUtc -gt [datetime]::MinValue.AddSeconds(2)) { $StartTimeUtc.AddSeconds(-2) } else { $StartTimeUtc }
+        try { return [System.IO.File]::GetLastWriteTimeUtc($Current.path) -ge $freshSince } catch { return $false }
+    }
+    return -not $Previous.path -and $Current.lastWriteUtc -ge $StartTimeUtc
 }
 
 function Stop-DeskProcessTree {
@@ -231,13 +290,15 @@ function Invoke-DeskProcessMonitor {
     $sessionPattern = switch ($Agent) {
         'codex' { '(?i)session id:\s*([0-9a-f-]+)(?=[^0-9a-f-])|"thread_id"\s*:\s*"([^"]+)"' }
         'copilot' { '"sessionId"\s*:\s*"([^"]+)"' }
+        'dsh' { '"sessionId"\s*:\s*"([A-Za-z0-9_-]+)"' }
     }
+    $currentSessionId = $SessionId
     if ($SessionProbeHintPath) {
         try { $SessionProbeHintPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SessionProbeHintPath) } catch {}
     }
 
     $streams = @(
-        @{ reader = $Process.StandardOutput; console = [Console]::Out; text = $Stdout; full = $OutputText; tail = ''; buffer = [char[]]::new(4096) }
+        @{ isStdout = $true; reader = $Process.StandardOutput; console = [Console]::Out; text = $Stdout; full = $OutputText; tail = ''; buffer = [char[]]::new(4096) }
         @{ reader = $Process.StandardError; console = [Console]::Error; text = $Stderr; tail = ''; buffer = [char[]]::new(4096) }
     )
     foreach ($stream in $streams) { $stream.read = $stream.reader.ReadAsync($stream.buffer, 0, $stream.buffer.Length) }
@@ -284,14 +345,14 @@ function Invoke-DeskProcessMonitor {
                 $previousTree = $previousSession = $probe = $null
 
                 $chunk = [string]::new($stream.buffer, 0, $n)
-                if ($sessionPattern) {
+                if ($sessionPattern -and ($Agent -ne 'dsh' -or $stream.isStdout)) {
                     $tail = $stream.tail + $chunk
                     $matchesFound = [regex]::Matches($tail, $sessionPattern)
                     if ($matchesFound.Count -gt 0) {
                         $match = $matchesFound[$matchesFound.Count - 1]
                         $id = $match.Groups[1].Value
                         if (-not $id) { $id = $match.Groups[2].Value }
-                        if ($id -match '^[A-Za-z0-9_-]+$') { $SessionId = $id }
+                        if ($id -match '^[A-Za-z0-9_-]+$') { $currentSessionId = $id }
                         $tail = $tail.Substring($match.Index + $match.Length)
                     }
                     $stream.tail = $tail.Substring([Math]::Max(0, $tail.Length - 1024))
@@ -334,16 +395,7 @@ function Invoke-DeskProcessMonitor {
                     $baselineTaken = $true
                 } else {
                     $treeDelta = Measure-DeskTreeDelta -Previous $previousTree -Current $probe.tree
-                    $sessionActive = $false
-                    if ($previousSession.ok -and $probe.session.ok -and $probe.session.path -and
-                        $previousSession.sessionId -eq $probe.session.sessionId) {
-                        if ($previousSession.path -eq $probe.session.path) {
-                            $sessionActive = $probe.session.length -gt $previousSession.length -or
-                                $probe.session.lastWriteUtc -gt $previousSession.lastWriteUtc
-                        } elseif (-not $previousSession.path) {
-                            $sessionActive = $probe.session.lastWriteUtc -ge $StartTimeUtc
-                        }
-                    }
+                    $sessionActive = Test-DeskSessionActivity $Agent $previousSession $probe.session $StartTimeUtc
                     $detail = 'session_active={0}; {1}' -f $sessionActive, $treeDelta.detail
                     if ($treeDelta.treeActive -or $sessionActive) {
                         $state = 'grace_active'
@@ -407,7 +459,7 @@ function Invoke-DeskProcessMonitor {
             $probe = @{
                 baseline = -not $baselineTaken
                 tree = $tree
-                session = Get-DeskSessionSnapshot -Agent $Agent -SessionId $SessionId -StartTimeUtc $StartTimeUtc `
+                session = Get-DeskSessionSnapshot -Agent $Agent -SessionId $currentSessionId -StartTimeUtc $StartTimeUtc `
                     -SessionProbeHintPath $SessionProbeHintPath -Previous $previousSession
             }
             if ($baselineTaken) { $probeAt = $TotalSw.Elapsed.TotalSeconds + $interval / 1000.0 }

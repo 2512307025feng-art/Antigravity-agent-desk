@@ -17,6 +17,19 @@ const bom = Buffer.from([0xef, 0xbb, 0xbf]);
 const windows = { skip: process.platform !== 'win32' };
 const encoder = new TextDecoder('utf-8', { fatal: true });
 const sessionId = 'b8f23f68-64ef-4ef0-a7d3-027442d55d78';
+const dshSessionId = `session-${sessionId}`;
+const dshEvents = [
+  { type: 'session', sessionId: dshSessionId, cwd: '/fixture/project' },
+  { type: 'status', phase: 'turn_start', turn: 1 },
+  { type: 'status', phase: 'step_start', turn: 1, step: 1 },
+  { type: 'thinking', text: 'Inspecting the version file' },
+  { type: 'tool_call', callId: 'read-1', tool: 'read', input: { path: 'package.json' } },
+  { type: 'tool_result', callId: 'read-1', status: 'completed', result: 'fixture tool payload' },
+  { type: 'status', phase: 'step_end', turn: 1, step: 1, usage: { outputTokens: 2 } },
+  { type: 'text', text: 'streamed draft' },
+  { type: 'status', phase: 'turn_end', turn: 1, reason: { kind: 'completed' } },
+  { type: 'final', text: '1.4.1' },
+];
 
 const fakeCli = String.raw`
 const fs = require('node:fs');
@@ -43,6 +56,10 @@ async function main() {
   }
   const pidFile = process.env.DESK_TEST_PID_FILE;
   fs.writeFileSync(pidFile, String(process.pid));
+  const emit = (event) => process.stdout.write(JSON.stringify(event) + '\n');
+  if (scenario.startsWith('dsh-') && (args[0] !== '--profile' || args[1] !== 'headless' || !args.includes('--json'))) {
+    throw new Error('headless launcher must request --json');
+  }
   switch (scenario) {
     case 'args':
       process.stdout.write(JSON.stringify({ args, stdin: fs.readFileSync(0, 'utf8') }));
@@ -51,6 +68,41 @@ async function main() {
       for (let i = 0; i < 10; i++) { process.stdout.write('x'); await pause(180); }
       process.stdout.write('done');
       break;
+    case 'dsh-events': {
+      const patch = args[args.indexOf('--patch') + 1];
+      if (!fs.existsSync(patch)) throw new Error('expected generated overlay');
+      const events = process.env.DESK_TEST_DSH_EVENTS;
+      process.stdout.write(events.slice(0, 30));
+      await pause(100);
+      process.stdout.write(events.slice(30));
+      process.exitCode = Number(process.env.DESK_TEST_DSH_EXIT_CODE || 0);
+      break;
+    }
+    case 'dsh-thinking':
+    case 'dsh-empty-thinking': {
+      emit({ type: 'text', text: 'unfinished draft' });
+      // A nonempty pulse followed by empty events must not sustain a thinking round.
+      emit({ type: 'thinking', text: 'first pulse' });
+      const thinkingText = scenario === 'dsh-thinking' ? 'still thinking' : '';
+      for (let i = 0; i < 26; i++) {
+        emit({ type: 'thinking', text: thinkingText });
+        await pause(85);
+      }
+      emit({ type: 'final', text: 'finished' });
+      break;
+    }
+    case 'dsh-session': {
+      emit({ type: 'session', sessionId: process.env.DESK_TEST_SESSION_ID });
+      await pause(1250);
+      const session = process.env.DESK_TEST_SESSION_FILE;
+      fs.mkdirSync(require('node:path').dirname(session), { recursive: true });
+      for (let i = 0; i < 8; i++) {
+        fs.appendFileSync(session, 'fixture activity\n');
+        await pause(160);
+      }
+      emit({ type: 'final', text: 'session-ok' });
+      break;
+    }
     case 'grandchild': {
       const child = spawn(process.execPath, [__filename, 'worker'], { stdio: 'ignore', windowsHide: true });
       fs.appendFileSync(pidFile, ' ' + child.pid);
@@ -150,6 +202,10 @@ function readUtf8(file) {
   return encoder.decode(bytes);
 }
 
+function toNdjson(events, newline = '\n') {
+  return events.map((event) => JSON.stringify(event) + newline).join('');
+}
+
 function makeFixture(t, { agent = 'copilot', include = helpers } = {}) {
   const dir = temporaryDirectory(t);
   const [name, cliParam] = launchers[agent];
@@ -181,7 +237,7 @@ function makeFixture(t, { agent = 'copilot', include = helpers } = {}) {
   fs.writeFileSync(settingsFile, '{}');
 
   return {
-    dir, outputFile, pidFile, homes,
+    dir, dataDir, outputFile, pidFile, homes,
     run(scenario, { idle = 1, total = 7, env = {}, params = {}, cimBody } = {}) {
       const args = {
         WorkDir: dir, SettingsPath: settingsFile, [cliParam]: cli, TimeoutSec: idle,
@@ -197,6 +253,7 @@ function makeFixture(t, { agent = 'copilot', include = helpers } = {}) {
         ANTIGRAVITY_DESK_OBSERVE_GRACE_SEC: '1',
         ANTIGRAVITY_DESK_MAX_IDLE_GRACE_SEC: '3',
         ANTIGRAVITY_DESK_DRAIN_GRACE_MS: '300',
+        ANTIGRAVITY_DESK_OVERLAY_MAX_AGE_SEC: '',
         ...env,
       };
       if (cimBody) {
@@ -377,6 +434,190 @@ test('unbroken small stdout chunks reset the quiet clock in DSH', windows, (t) =
   assert.deepEqual(events.map(({ event }) => event), ['start', 'finish']);
   assert.ok(events.at(-1).durationMs > 1000);
   assert.ok(Date.parse(events.at(-1).lastOutputAt) >= Date.parse(events[0].processStartedAt));
+});
+
+test('DSH default mode consumes headless NDJSON and archives only the final answer', windows, (t) => {
+  const fixture = makeFixture(t, { agent: 'dsh' });
+  const result = fixture.run('dsh-events', {
+    params: { MaxThinkingSec: 0 },
+    env: { DESK_TEST_DSH_EVENTS: toNdjson(dshEvents) },
+  });
+  assertExit(result, 0);
+  assert.match(result.stderr, new RegExp(`\\[dsh\\] session=${dshSessionId}`));
+  assert.match(result.stderr, /\[dsh\] step 1: thinking/);
+  assert.match(result.stderr, /\[dsh\] step 1: tool=read/);
+  assert.doesNotMatch(result.stderr, /"type":|fixture tool payload|streamed draft/);
+  assert.equal(result.stdout, '1.4.1\n');
+  assert.equal(readUtf8(fixture.outputFile), '1.4.1');
+  const events = fixture.events();
+  assertBudget(events, 1, 7);
+  const finish = events.at(-1);
+  assert.ok(Date.parse(finish.lastOutputAt) >= Date.parse(events[0].processStartedAt));
+  assert.equal(finish.outputSummary, '1.4.1');
+  assert.equal(readUtf8(finish.outputFile), '1.4.1');
+});
+
+test('DSH explicit JSON mode passes through raw NDJSON, including CRLF', windows, (t) => {
+  const fixture = makeFixture(t, { agent: 'dsh' });
+  const ndjson = toNdjson(dshEvents, '\r\n').trimEnd();
+  const result = fixture.run('dsh-events', {
+    params: { Json: true },
+    env: { DESK_TEST_DSH_EVENTS: ndjson },
+  });
+  assertExit(result, 0);
+  assert.equal(result.stderr, '');
+  assert.equal(result.stdout, ndjson);
+  assert.equal(readUtf8(fixture.outputFile), ndjson);
+});
+
+test('DSH assembles text chunks or result content and reports structured errors on stderr', windows, async (t) => {
+  const textParts = [{ type: 'text', text: 'first ' }, { type: 'text', text: 'second' }];
+  for (const [name, events, answer, exitCode] of [
+    ['uses result when final is empty', [...textParts, { type: 'result', result: 'result answer' }, { type: 'final', text: '' }], 'result answer', 0],
+    ['joins text without a final event', textParts, 'first second', 0],
+    ['reports a turn_end error once', [
+      { type: 'status', phase: 'turn_end', reason: { kind: 'error', error: { message: 'fixture error', code: 'fixture' } } },
+      { type: 'error', message: 'fixture error' },
+    ], '', 7],
+  ]) {
+    await t.test(name, (child) => {
+      const fixture = makeFixture(child, { agent: 'dsh' });
+      const result = fixture.run('dsh-events', {
+        env: { DESK_TEST_DSH_EVENTS: toNdjson(events).trimEnd(), DESK_TEST_DSH_EXIT_CODE: String(exitCode) },
+      });
+      assertExit(result, exitCode);
+      assert.equal(result.stdout, answer ? answer + '\n' : '');
+      if (answer) {
+        assert.equal(readUtf8(fixture.outputFile), answer);
+        assert.equal(fixture.events().at(-1).outputSummary, answer);
+      } else {
+        assert.equal(result.stderr.trim(), '[dsh] error: fixture error');
+        assert.equal(fixture.events().at(-1).outputSummary, 'fixture error');
+        assert.ok(!fs.existsSync(fixture.outputFile));
+      }
+    });
+  }
+});
+
+for (const [mode, params] of [['default', {}], ['explicit JSON', { Json: true }]]) {
+  test(`DSH ${mode} times out continuous thinking but permits empty thinking events`, windows, (t) => {
+    const fixture = makeFixture(t, { agent: 'dsh' });
+    const options = { params: { MaxThinkingSec: 1, ...params } };
+    const result = fixture.run('dsh-thinking', options);
+    assertExit(result, 125);
+    assert.match(result.stderr, /思考超时熔断/);
+    const finish = fixture.events().at(-1);
+    assert.equal(finish.status, 'timeout');
+    assert.equal(finish.timeoutReason, 'thinking_timeout');
+    assert.equal(finish.killOk, true);
+    if (params.Json) {
+      const raw = result.stdout.trimEnd().split('\n').map((line) => JSON.parse(line));
+      assert.deepEqual(raw[0], { type: 'text', text: 'unfinished draft' });
+      assert.ok(raw.length > 2 && raw.slice(1).every(({ type }) => type === 'thinking'));
+      assert.equal(readUtf8(fixture.outputFile), result.stdout);
+    } else {
+      assert.equal(result.stdout, '');
+      assert.ok(!fs.existsSync(fixture.outputFile));
+    }
+
+    const completed = fixture.run('dsh-empty-thinking', options);
+    assertExit(completed, 0);
+    assert.doesNotMatch(completed.stderr, /思考超时熔断/);
+    assert.ok(fixture.events().at(-1).durationMs > 1000);
+    if (params.Json) {
+      assert.match(completed.stdout, /"type":"thinking","text":""/);
+      assert.match(completed.stdout, /"type":"final","text":"finished"/);
+      assert.equal(readUtf8(fixture.outputFile), completed.stdout);
+    } else {
+      assert.equal(completed.stdout, 'finished\n');
+      assert.equal(readUtf8(fixture.outputFile), 'finished');
+    }
+  });
+}
+
+test('DSH session probe aggregates exact session files and prefers the compressed journal', windows, (t) => {
+  const dir = temporaryDirectory(t);
+  const main = path.join(dir, 'sessions', 'encoded-project', dshSessionId, 'session.v4.jsonl.zstd');
+  const cache = path.join(dir, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`);
+  const unrelated = path.join(dir, 'sessions', 'other-project', dshSessionId + '-other', 'session.v4.jsonl.zstd');
+  for (const file of [main, cache, unrelated]) fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(cache, 'cache');
+  fs.writeFileSync(unrelated, 'unrelated');
+  const cacheTime = new Date('2026-12-05T01:02:03Z');
+  fs.utimesSync(cache, cacheTime, cacheTime);
+  assertExit(runPowerShell(dir, commandArgs(`
+$ErrorActionPreference = 'Stop'
+. $env:DESK_TEST_MONITOR
+$start = [datetime]::UtcNow
+$cacheTime = [datetime]::Parse($env:DESK_TEST_CACHE_TIME).ToUniversalTime()
+$before = Get-DeskSessionSnapshot dsh $env:DESK_TEST_SESSION_ID $start '' $null
+if (-not $before.ok -or $before.sessionId -ne $env:DESK_TEST_SESSION_ID -or
+    $before.path -ne $env:DESK_TEST_CACHE -or $before.length -ne 5 -or
+    $before.lastWriteUtc -ne $cacheTime -or $before.lastWriteUtc.Kind -ne 'Utc') { throw 'Incorrect cache snapshot' }
+[IO.File]::WriteAllText($env:DESK_TEST_MAIN, 'journal')
+[IO.File]::SetLastWriteTimeUtc($env:DESK_TEST_MAIN, $cacheTime.AddMinutes(-1))
+$after = Get-DeskSessionSnapshot dsh $env:DESK_TEST_SESSION_ID $start '' $before
+if (-not $after.ok -or $after.path -ne $env:DESK_TEST_MAIN -or $after.length -ne 12 -or
+    $after.lastWriteUtc -ne $cacheTime) { throw 'Incorrect aggregate after the journal appears' }
+if (-not (Test-DeskSessionActivity dsh $before $after $start)) { throw 'Missing activity on primary path change' }
+$same = Get-DeskSessionSnapshot dsh $env:DESK_TEST_SESSION_ID $start '' $after
+if ($same.length -ne 12 -or (Test-DeskSessionActivity dsh $after $same $start)) { throw 'Duplicate or idle session file' }
+$bare = Get-DeskSessionSnapshot dsh $env:DESK_TEST_BARE_ID $start '' $null
+if ($bare.sessionId -ne $env:DESK_TEST_BARE_ID -or $bare.path -ne $after.path -or
+    $bare.length -ne $after.length) { throw 'Missing prefixed journal for a bare ID' }
+$invalid = Get-DeskSessionSnapshot dsh '../invalid' $start '' $after
+if (-not $invalid.ok -or $invalid.path) { throw 'Probed an invalid session ID' }
+`), {
+    DSH_HOME: dir,
+    DESK_TEST_MONITOR: path.join(scriptsDir, 'liveness-monitor.ps1'),
+    DESK_TEST_MAIN: main,
+    DESK_TEST_CACHE: cache,
+    DESK_TEST_CACHE_TIME: cacheTime.toISOString(),
+    DESK_TEST_SESSION_ID: dshSessionId,
+    DESK_TEST_BARE_ID: sessionId,
+  }), 0);
+});
+
+test('silent DSH gets grace when its session probe switches from cache to journal', windows, (t) => {
+  const fixture = makeFixture(t, { agent: 'dsh' });
+  const home = fixture.homes.DSH_HOME;
+  const cache = path.join(home, 'storages', 'session_projcache', 'sessions', `${dshSessionId}.json`);
+  fs.mkdirSync(path.dirname(cache), { recursive: true });
+  fs.writeFileSync(cache, '{}');
+  const result = fixture.run('dsh-session', {
+    params: { MaxThinkingSec: 0 },
+    cimBody: 'throw "Fixture process tree counters are unavailable"',
+    env: {
+      DESK_TEST_SESSION_ID: dshSessionId,
+      DESK_TEST_SESSION_FILE: path.join(home, 'sessions', 'encoded-project', dshSessionId, 'session.v4.jsonl.zstd'),
+    },
+  });
+  assertExit(result, 0);
+  assert.equal(result.stdout, 'session-ok\n');
+  assert.equal(readUtf8(fixture.outputFile), 'session-ok');
+  const events = fixture.events();
+  assertBudget(events, 1, 7);
+  const beat = events.find(({ livenessState, livenessDetail }) =>
+    livenessState === 'grace_active' && /session_active=True/.test(livenessDetail));
+  assert.ok(beat, JSON.stringify(events));
+  assert.ok(Date.parse(beat.ts) - Date.parse(beat.lastOutputAt) >= 1000);
+});
+
+test('DSH removes expired orphan overlays and cleans up its own overlay', windows, (t) => {
+  const fixture = makeFixture(t, { agent: 'dsh' });
+  const old = path.join(fixture.dataDir, 'tmp-dsh-patch-old.yml');
+  const active = path.join(fixture.dataDir, 'tmp-dsh-patch-active.yml');
+  const settings = path.join(fixture.dataDir, 'settings.json');
+  fs.writeFileSync(old, 'old patch');
+  fs.writeFileSync(active, 'active patch');
+  const oldTime = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  fs.utimesSync(old, oldTime, oldTime);
+  fs.utimesSync(settings, oldTime, oldTime);
+  const result = fixture.run('dsh-events', { env: { DESK_TEST_DSH_EVENTS: toNdjson(dshEvents) } });
+  assertExit(result, 0);
+  assert.equal(readUtf8(active), 'active patch');
+  assert.equal(readUtf8(settings), '{}');
+  assert.deepEqual(fs.readdirSync(fixture.dataDir).filter((name) => /^tmp-dsh-patch-.*\.yml$/.test(name)), [path.basename(active)]);
 });
 
 test('a silent grandchild doing CPU work gets grace and returns its output', windows, (t) => {

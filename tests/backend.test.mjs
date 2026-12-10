@@ -1407,6 +1407,35 @@ function createDshLauncherFixture(t, { withMonitor = false } = {}) {
     for (const script of ['liveness-monitor.ps1', 'activity-logger.ps1']) {
       fs.copyFileSync(path.join(PLUGIN_ROOT, 'scripts', script), path.join(fixture, 'scripts', script));
     }
+    // Restricted Windows sandboxes may deny both taskkill /T and Win32_Process.
+    // Fall back to the real fixture PIDs so the test can still verify tree cleanup.
+    fs.appendFileSync(path.join(fixture, 'scripts', 'liveness-monitor.ps1'), String.raw`
+function Get-CimInstance {
+    [CmdletBinding()]
+    param([string]$ClassName, [int]$OperationTimeoutSec)
+    try {
+        CimCmdlets\Get-CimInstance -ClassName $ClassName -OperationTimeoutSec $OperationTimeoutSec -ErrorAction Stop
+        return
+    } catch {}
+    $childId = [int][IO.File]::ReadAllText($env:DESK_TEST_DSH_PID_FILE)
+    $parentId = 0
+    foreach ($processId in @($RootPid, $childId)) {
+        $process = Get-Process -Id $processId -ErrorAction SilentlyContinue
+        if ($process) {
+            [pscustomobject]@{
+                ProcessId = $processId
+                ParentProcessId = $parentId
+                CreationDate = $process.StartTime
+                KernelModeTime = $process.PrivilegedProcessorTime.Ticks
+                UserModeTime = $process.UserProcessorTime.Ticks
+                ReadTransferCount = 0
+                WriteTransferCount = 0
+            }
+        }
+        $parentId = $processId
+    }
+}
+`);
   }
 
   const fakeDsh = path.join(fixture, 'fake-dsh.cmd');
@@ -1414,9 +1443,10 @@ function createDshLauncherFixture(t, { withMonitor = false } = {}) {
   fs.writeFileSync(path.join(fixture, 'fake-dsh.cjs'), String.raw`
 const fs = require('node:fs');
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const scenario = process.env.DESK_TEST_SCENARIO;
-const json = process.argv[3] === '--json';
-const emit = (type) => process.stdout.write(JSON.stringify({ type }) + '\n');
+const formatScenario = process.env.DESK_TEST_SCENARIO;
+const scenario = formatScenario.replace(/^text-/, '');
+const json = !formatScenario.startsWith('text-');
+const emit = (type, fields) => process.stdout.write(JSON.stringify({ type, ...fields }) + '\n');
 async function reasoningFor(ms) {
   if (!json) {
     // Split the reasoning header across separate reads, then stream without newlines.
@@ -1438,7 +1468,11 @@ async function reasoningFor(ms) {
 
 async function main() {
   fs.readFileSync(0);
-  if (scenario === 'monitor') process.stderr.write('fixture-pid=' + process.pid + '\n');
+  if (process.argv[3] !== '--json') throw new Error('headless launcher must request --json');
+  if (scenario === 'monitor') {
+    fs.writeFileSync(process.env.DESK_TEST_DSH_PID_FILE, String(process.pid));
+    process.stderr.write('fixture-pid=' + process.pid + '\n');
+  }
   if (scenario === 'overlay') {
     process.stdout.write(fs.readFileSync(process.argv[2], 'utf8'));
     return;
@@ -1455,20 +1489,35 @@ async function main() {
   } else {
     await reasoningFor(2600);
   }
-  if (json) emit('result');
+  if (json) emit('result', { content: 'done' });
   else process.stdout.write('done\n');
 }
 main().catch((error) => { console.error(error); process.exitCode = 1; });
 `);
 
-  const run = (scenario, ...args) => spawnSync('powershell.exe', [
-    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', ...args,
-  ], {
-    env: { ...process.env, DESK_TEST_LAUNCHER: launcher, DESK_TEST_SCENARIO: scenario },
-    encoding: 'utf8',
-    timeout: 15_000,
-    windowsHide: true,
-  });
+  const run = (scenario, ...args) => {
+    const stdoutPath = path.join(fixture, 'shell.stdout');
+    const stderrPath = path.join(fixture, 'shell.stderr');
+    const stdout = fs.openSync(stdoutPath, 'w');
+    const stderr = fs.openSync(stderrPath, 'w');
+    try {
+      const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', ...args], {
+        env: {
+          ...process.env,
+          DESK_TEST_LAUNCHER: launcher,
+          DESK_TEST_SCENARIO: scenario,
+          DESK_TEST_DSH_PID_FILE: path.join(fixture, 'dsh.pid'),
+        },
+        stdio: ['ignore', stdout, stderr],
+        timeout: 15_000,
+        windowsHide: true,
+      });
+      return { ...result, stdout: fs.readFileSync(stdoutPath, 'utf8'), stderr: fs.readFileSync(stderrPath, 'utf8') };
+    } finally {
+      fs.closeSync(stdout);
+      fs.closeSync(stderr);
+    }
+  };
   const parsed = run('overlay', '-Command', [
     '$tokens = $null; $errors = $null;',
     '[void][System.Management.Automation.Language.Parser]::ParseFile($env:DESK_TEST_LAUNCHER, [ref]$tokens, [ref]$errors);',
@@ -1545,11 +1594,13 @@ test('DSH PowerShell launcher trips the fuse only for continuous thinking', {
   const { launch, dataDir } = fixture;
 
   for (const [label, scenario, saved, args, status] of [
-    ['continuous stderr reasoning times out', 'continuous', 0, ['-MaxThinkingSec', '2'], 125],
-    ['tool work after 0.6 s of thinking completes', 'tool', null, ['-MaxThinkingSec', '2'], 0],
+    ['continuous stderr reasoning times out', 'text-continuous', 0, ['-MaxThinkingSec', '2'], 125],
+    ['tool work after 0.6 s of thinking completes', 'text-tool', null, ['-MaxThinkingSec', '2'], 0],
     ['disabled fuse permits prolonged thinking', 'continuous', 60, ['-MaxThinkingSec', '0'], 0],
     ['invalid saved threshold falls back to the default', 'continuous', 2, [], 0],
-    ['a new stderr marker restarts the timer', 'rounds', null, ['-MaxThinkingSec', '2'], 0],
+    ['a new stderr marker restarts the timer', 'text-rounds', null, ['-MaxThinkingSec', '2'], 0],
+    ['continuous JSON thinking times out in default mode', 'continuous', null, ['-MaxThinkingSec', '2'], 125],
+    ['a JSON tool event ends the thinking round in default mode', 'rounds', null, ['-MaxThinkingSec', '2'], 0],
     ['continuous JSON thinking times out', 'continuous', null, ['-Json', '-MaxThinkingSec', '2'], 125],
     ['a JSON tool event ends the thinking round', 'rounds', null, ['-Json', '-MaxThinkingSec', '2'], 0],
   ]) {
@@ -1581,7 +1632,6 @@ test('DSH thinking timeout kills the monitored process tree before recording fin
   assert.equal(launched.status, 125, launched.stderr || launched.stdout);
   const childPid = Number(launched.stderr.match(/fixture-pid=(\d+)/)?.[1]);
   assert.ok(childPid > 0);
-  assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' });
   const events = fs.readFileSync(path.join(dataDir, 'activity.jsonl'), 'utf8')
     .trim().split(/\r?\n/).map((line) => JSON.parse(line));
   assert.deepEqual(events.map(({ event }) => event), ['start', 'finish']);
@@ -1591,6 +1641,7 @@ test('DSH thinking timeout kills the monitored process tree before recording fin
   assert.equal(finish.exitCode, 125);
   assert.equal(finish.timeoutReason, 'thinking_timeout');
   assert.equal(finish.killOk, true);
+  assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' }, finish.livenessDetail);
   assert.ok(finish.lastOutputAt);
   assert.match(finish.outputSummary, /思考超时熔断/);
   assert.equal(fs.readdirSync(dataDir).some((file) => file.startsWith('tmp-dsh-patch-')), false);
