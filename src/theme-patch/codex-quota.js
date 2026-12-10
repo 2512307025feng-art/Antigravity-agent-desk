@@ -11,6 +11,7 @@
   const maxFastRetries = 12;
   const wrap = document.createElement('div');
   wrap.id = 'ag-desk-codex-quota-wrap';
+  wrap.setAttribute('data-ag-sidebar-card', '1');
   const btn = document.createElement('button');
   btn.id = 'ag-desk-codex-quota-btn';
   btn.type = 'button';
@@ -277,9 +278,63 @@
     }
   }
 
+  function isHorizontalFlexRow(el) {
+    if (!el || el.nodeType !== 1) return false;
+    try {
+      if (typeof window.getComputedStyle === 'function') {
+        const cs = window.getComputedStyle(el);
+        if (cs) {
+          const display = (cs.display || '').toLowerCase();
+          const dir = (cs.flexDirection || '').toLowerCase();
+          if (display === 'flex' || display === 'inline-flex') {
+            return dir === 'row' || dir === 'row-reverse' || !dir;
+          }
+          if (display && display !== 'block' && display !== 'contents') {
+            return false;
+          }
+        }
+      }
+    } catch {}
+    const cls = el.classList;
+    if (cls && (cls.contains('flex') || cls.contains('inline-flex'))) {
+      return !(cls.contains('flex-col') || cls.contains('flex-col-reverse'));
+    }
+    return false;
+  }
+
+  function resolveSidebarMountTarget(settingsBtn) {
+    if (!settingsBtn?.parentElement) return null;
+    const directParent = settingsBtn.parentElement;
+    let anchor = settingsBtn;
+    let parent = directParent;
+    for (
+      let hops = 0;
+      hops < 4 && parent && parent !== document.body && parent !== document.documentElement && isHorizontalFlexRow(parent);
+      hops += 1
+    ) {
+      const nextParent = parent.parentElement;
+      if (!nextParent || nextParent === document.body || nextParent === document.documentElement) {
+        return { parent: directParent, anchor: settingsBtn };
+      }
+      anchor = parent;
+      parent = nextParent;
+    }
+    return { parent, anchor };
+  }
+
+  function isOtherSidebarCard(el) {
+    if (!el || el === wrap) return false;
+    const id = el.id || '';
+    return id === 'ag-sidebar-quota-wrap'
+      || el.getAttribute?.('data-ag-quota-ui') !== null
+      || el.getAttribute?.('data-ag-sidebar-card') !== null
+      || /(?:quota|usage|credit|card|widget)/i.test(id);
+  }
+
   function mount() {
     const settingsBtn = document.querySelector('[data-testid="settings-button"]');
-    const parent = settingsBtn?.parentElement ?? null;
+    const target = resolveSidebarMountTarget(settingsBtn);
+    const parent = target?.parent ?? null;
     if (parent !== observedParent) {
       observer.disconnect();
       observedParent = parent;
@@ -291,7 +346,12 @@
       }
     }
     if (!parent) return false;
-    const anchor = parent.querySelector(':scope > #ag-sidebar-quota-wrap') || settingsBtn;
+    let anchor = target.anchor;
+    for (let cursor = anchor.previousElementSibling; cursor; cursor = cursor.previousElementSibling) {
+      if (cursor === wrap) continue;
+      if (isOtherSidebarCard(cursor)) anchor = cursor;
+      else break;
+    }
     if (wrap.parentElement !== parent || wrap.nextElementSibling !== anchor) {
       parent.insertBefore(wrap, anchor);
     }

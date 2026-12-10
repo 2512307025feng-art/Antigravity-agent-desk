@@ -110,10 +110,12 @@ test('the JavaScript asset parses as a custom.js function body', () => {
 });
 
 class Element extends EventTarget {
+  nodeType = 1;
   children = [];
   attributes = new Map();
   dataset = {};
   style = {};
+  classNames = new Set();
   parentElement = null;
   text = '';
 
@@ -121,10 +123,20 @@ class Element extends EventTarget {
     super();
     this.tag = tag;
     this.namespaceURI = namespaceURI;
+    this.classList = {
+      add: (...names) => names.forEach((name) => this.classNames.add(name)),
+      contains: (name) => this.classNames.has(name),
+    };
   }
 
   get isConnected() {
     return this.tag === 'body' || Boolean(this.parentElement?.isConnected);
+  }
+
+  get previousElementSibling() {
+    const siblings = this.parentElement?.children;
+    const index = siblings?.indexOf(this) ?? -1;
+    return index > 0 ? siblings[index - 1] : null;
   }
 
   get nextElementSibling() {
@@ -206,6 +218,8 @@ function setupCard(t, fetchCard, { cached = null, mount = true } = {}) {
   if (mount) addSidebar();
 
   const document = Object.assign(new EventTarget(), {
+    body,
+    documentElement: new Element('html'),
     hidden: false,
     baseURI: 'https://app.example/',
     createElement: (tag) => new Element(tag),
@@ -222,6 +236,9 @@ function setupCard(t, fetchCard, { cached = null, mount = true } = {}) {
   const window = {
     location: { protocol: 'https:' },
     localStorage: { getItem: () => JSON.stringify(cached), setItem() {} },
+    getComputedStyle(el) {
+      return el?.computedStyle ?? null;
+    },
   };
   window.top = window;
   const fetch = t.mock.fn(fetchCard);
@@ -487,4 +504,39 @@ test('teardown cancels a scheduled startup retry', async (t) => {
   teardown();
   t.mock.timers.tick(600);
   assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('card escapes a horizontal settings row and mounts above other cards or directly above settings', (t) => {
+  const { body, settings } = setupCard(t, async () => quotaResponse(), { mount: false });
+  const sidebar = new Element('div');
+  sidebar.computedStyle = { display: 'flex', flexDirection: 'column' };
+  const nav = new Element('nav');
+  const otherCard = new Element('div');
+  otherCard.id = 'custom-usage-card';
+  const ghangCard = new Element('div');
+  ghangCard.id = 'ag-sidebar-quota-wrap';
+  ghangCard.setAttribute('data-ag-quota-ui', '1');
+  const settingsRow = new Element('div');
+  settingsRow.computedStyle = { display: 'flex', flexDirection: 'row' };
+  const extraIcon = new Element('button');
+  settingsRow.append(settings, extraIcon);
+  sidebar.append(nav, otherCard, ghangCard, settingsRow);
+  body.append(sidebar);
+
+  t.mock.timers.tick(120);
+  assert.deepEqual(settingsRow.children, [settings, extraIcon]);
+  assert.equal(sidebar.children[0], nav);
+  assert.equal(sidebar.children[1].id, 'ag-desk-codex-quota-wrap');
+  assert.equal(sidebar.children[2], otherCard);
+  assert.equal(sidebar.children[3], ghangCard);
+  assert.equal(sidebar.children[4], settingsRow);
+
+  // Removing other cards keeps Codex directly above the horizontal settings row.
+  otherCard.remove();
+  ghangCard.remove();
+  t.mock.timers.tick(2000);
+  assert.deepEqual(settingsRow.children, [settings, extraIcon]);
+  assert.equal(sidebar.children[0], nav);
+  assert.equal(sidebar.children[1].id, 'ag-desk-codex-quota-wrap');
+  assert.equal(sidebar.children[2], settingsRow);
 });
