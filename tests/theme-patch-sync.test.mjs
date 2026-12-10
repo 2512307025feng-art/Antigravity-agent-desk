@@ -18,6 +18,7 @@ const ghang = '/* __AG_PLUGIN_QUOTA_BAR_START__ */\r\n/* existing customization 
   + '/* __AG_PLUGIN_QUOTA_BAR_END__ */';
 const block = `${start}\nfirst\n${end}`;
 const cardSource = fs.readFileSync(new URL('../src/theme-patch/codex-quota.js', import.meta.url), 'utf8');
+const cardCss = fs.readFileSync(new URL('../src/theme-patch/codex-quota.css', import.meta.url), 'utf8');
 
 function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-desk-theme-test-'));
@@ -144,6 +145,10 @@ class Element extends EventTarget {
     this.attributes.set(name, String(value));
   }
 
+  getAttribute(name) {
+    return this.attributes.get(name) ?? null;
+  }
+
   set title(value) {
     this.setAttribute('title', value);
   }
@@ -185,10 +190,15 @@ function setupCard(t, fetchCard, { cached = null, mount = true } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1000000 });
   const body = new Element('body');
   const settings = new Element('button');
+  let quotaBtn;
+  let fadeObserver;
   function addSidebar() {
     const sidebar = new Element('div');
     const ghangCard = new Element('div');
     ghangCard.id = 'ag-sidebar-quota-wrap';
+    quotaBtn = new Element('button');
+    quotaBtn.id = 'ag-sidebar-quota-btn';
+    ghangCard.append(quotaBtn);
     sidebar.append(ghangCard, settings);
     body.append(sidebar);
     return sidebar;
@@ -200,6 +210,10 @@ function setupCard(t, fetchCard, { cached = null, mount = true } = {}) {
     baseURI: 'https://app.example/',
     createElement: (tag) => new Element(tag),
     createElementNS: (namespace, tag) => new Element(tag, namespace),
+    getElementById(id) {
+      assert.equal(id, 'ag-sidebar-quota-btn');
+      return quotaBtn?.isConnected ? quotaBtn : null;
+    },
     querySelector(selector) {
       assert.equal(selector, '[data-testid="settings-button"]');
       return settings.isConnected ? settings : null;
@@ -216,11 +230,22 @@ function setupCard(t, fetchCard, { cached = null, mount = true } = {}) {
     window, document, fetch, AbortController, URL, Date,
     setTimeout, clearTimeout, setInterval, clearInterval,
     ResizeObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class {
+      constructor(callback) { this.callback = callback; }
+      observe(target, options) {
+        assert.equal(options.attributes, true);
+        assert.deepEqual(Array.from(options.attributeFilter), ['data-card-fade']);
+        assert.deepEqual(Object.keys(options).sort(), ['attributeFilter', 'attributes']);
+        assert.equal(fadeObserver, null);
+        fadeObserver = { target, notify: this.callback };
+      }
+      disconnect() { fadeObserver = null; }
+    },
     console: { warn() {} },
     ctx: { onCleanup: (callback) => { teardown = callback; } },
   });
   t.after(teardown);
-  return { body, addSidebar, settings, teardown, fetch };
+  return { body, addSidebar, settings, teardown, fetch, window, getFadeObserver: () => fadeObserver };
 }
 
 const quota = {
@@ -256,11 +281,97 @@ test('card renders aligned labels and the inline ChatGPT mark without tooltip at
   checkNoTitle(btn);
   assert.doesNotMatch(cardSource, /btn\.title\s*=/);
 
-  const css = fs.readFileSync(new URL('../src/theme-patch/codex-quota.css', import.meta.url), 'utf8');
-  assert.match(css, /\.ag-dcq-label\s*\{[^}]*min-width:\s*34px;/);
-  assert.match(css, /@keyframes ag-dcq-spin\s*\{/);
-  assert.match(css, /\[data-loading="1"\] \.ag-dcq-brand\s*\{[^}]*animation:\s*ag-dcq-spin 0\.85s linear infinite;/);
-  assert.match(css, /\[data-compact="1"\] :is\(\.ag-dcq-row, \.ag-dcq-footer\)\s*\{\s*display: none;/);
+  assert.match(cardCss, /\.ag-dcq-label\s*\{[^}]*min-width:\s*38px;/);
+  assert.match(cardCss, /\.ag-dcq-row\s*\{[^}]*grid-template-columns: subgrid;/);
+  assert.match(cardCss, /@keyframes ag-dcq-spin\s*\{/);
+  assert.match(cardCss, /\[data-loading="1"\] \.ag-dcq-brand\s*\{[^}]*animation:\s*ag-dcq-spin 0\.85s linear infinite;/);
+  assert.match(cardCss, /\[data-compact="1"\] :is\(\.ag-dcq-row, \.ag-dcq-footer\)\s*\{\s*display: none;/);
+});
+
+test('expanded card styles provide themed prism, press, staggered fade and reduced motion', () => {
+  const expanded = '#ag-desk-codex-quota-wrap:not([data-compact="1"]) #ag-desk-codex-quota-btn';
+  const fade = `${expanded}:not([data-card-fade="0"])`;
+  function rule(selector, source = cardCss) {
+    const header = `${selector} {`;
+    const start = source.indexOf(header);
+    assert.notEqual(start, -1, selector);
+    return source.slice(start + header.length, source.indexOf('}', start));
+  }
+
+  assert.match(rule(expanded), /background: var\(--ag-qb-sidebar-rest-bg, var\(--ag-dcq-sidebar-rest-bg\)\);/);
+  assert.match(rule(`${expanded}:hover`), /transform: translateY\(-1px\);/);
+  assert.match(rule(`${expanded}:hover::before`), /animation: ag-dcq-prism-sweep 740ms /);
+  assert.match(rule(`${expanded}:hover::after`), /opacity: 1;/);
+  const pressed = `${expanded}:is(:active, [data-pressed="1"])`;
+  assert.match(rule(pressed), /transform: translateY\(1\.5px\) scale\(0\.978\);/);
+  assert.match(rule(`${pressed}::after`), /opacity: 0\.35;/);
+
+  assert.match(rule(`${fade} .ag-dcq-pct`), /color: var\(--ag-qb-rest-pct, var\(--ag-dcq-rest-pct\)\);/);
+  assert.match(rule(`${fade}:hover .ag-dcq-fill::after`), /transform: scaleX\(1\);/);
+  assert.match(rule(`${fade}:hover .ag-dcq-row:nth-of-type(2) .ag-dcq-fill::after`), /transition-delay: 125ms, 140ms;/);
+  assert.match(rule(`${fade}:hover .ag-dcq-row:nth-of-type(2) .ag-dcq-pct`), /transition-delay: 285ms;/);
+
+  const reduced = cardCss.slice(cardCss.indexOf('@media (prefers-reduced-motion: reduce)'));
+  assert.match(reduced, /^@media \(prefers-reduced-motion: reduce\)/);
+  assert.match(rule(`${expanded}:hover::before`, reduced), /animation: none;/);
+  assert.match(reduced, /\.ag-dcq-fill::after,\s*[^{}]+ \.ag-dcq-pct\s*\{[^}]*transition-duration: 120ms !important;[^}]*transition-delay: 0ms !important;[^}]*transform: none !important;/);
+});
+
+test('card fade follows the neighboring button, rebinds on rebuild and falls back to the global preference', (t) => {
+  const { body, addSidebar, window, teardown, getFadeObserver } = setupCard(t, async () => quotaResponse());
+  const [sidebar] = body.children;
+  const [wrap] = sidebar.children;
+  const [btn] = wrap.children;
+  function checkFade(expected) {
+    assert.equal(wrap.dataset.cardFade, expected);
+    assert.equal(btn.dataset.cardFade, expected);
+  }
+
+  const firstObserver = getFadeObserver();
+  checkFade('1');
+  firstObserver.target.setAttribute('data-card-fade', '0');
+  firstObserver.notify();
+  checkFade('0');
+  window.__ag_quota_bar_card_fade = false;
+  firstObserver.target.setAttribute('data-card-fade', '1');
+  firstObserver.notify();
+  checkFade('1');
+
+  sidebar.remove();
+  const rebuilt = addSidebar();
+  const replacement = rebuilt.children[0].children[0];
+  t.mock.timers.tick(2000);
+  assert.equal(rebuilt.children[0], wrap);
+  assert.equal(getFadeObserver().target, replacement);
+  checkFade('0');
+
+  window.__ag_quota_bar_card_fade = true;
+  btn.dispatchEvent(new Event('pointerenter'));
+  checkFade('1');
+  teardown();
+  assert.equal(getFadeObserver(), null);
+  window.__ag_quota_bar_card_fade = false;
+  btn.dispatchEvent(new Event('pointerenter'));
+  checkFade('1');
+});
+
+test('pointer press lasts 150 ms, restarts on repeated presses and is cleared on teardown', (t) => {
+  const { body, teardown } = setupCard(t, async () => quotaResponse());
+  const [btn] = body.children[0].children[0].children;
+  btn.dispatchEvent(new Event('pointerdown'));
+  assert.equal(btn.dataset.pressed, '1');
+  t.mock.timers.tick(100);
+  btn.dispatchEvent(new Event('pointerdown'));
+  t.mock.timers.tick(149);
+  assert.equal(btn.dataset.pressed, '1');
+  t.mock.timers.tick(1);
+  assert.equal(btn.dataset.pressed, undefined);
+
+  btn.dispatchEvent(new Event('pointerdown'));
+  teardown();
+  assert.equal(btn.dataset.pressed, undefined);
+  btn.dispatchEvent(new Event('pointerdown'));
+  assert.equal(btn.dataset.pressed, undefined);
 });
 
 test('manual refresh spins for at least 450 ms and preserves the countdown on throttled responses', async (t) => {

@@ -82,9 +82,11 @@
   let notice = '';
   let noticeTimer;
   let loadingTimer;
+  let pressedTimer;
   let fastMountTimer;
   let mounted = false;
   let observedParent = null;
+  let observedQuotaBtn = null;
   let disposed = false;
 
   function formatResetCountdown(resetsAtSec, nowMs) {
@@ -254,6 +256,27 @@
     }
   });
 
+  const cardFadeObserver = new MutationObserver(syncCardFade);
+
+  function syncCardFade() {
+    const quotaBtn = document.getElementById('ag-sidebar-quota-btn');
+    if (quotaBtn !== observedQuotaBtn) {
+      cardFadeObserver.disconnect();
+      observedQuotaBtn = quotaBtn;
+      if (quotaBtn) {
+        cardFadeObserver.observe(quotaBtn, { attributes: true, attributeFilter: ['data-card-fade'] });
+      }
+    }
+
+    let cardFade = quotaBtn?.getAttribute('data-card-fade');
+    if (cardFade !== '0' && cardFade !== '1') {
+      cardFade = window.__ag_quota_bar_card_fade === false ? '0' : '1';
+    }
+    if (wrap.dataset.cardFade !== cardFade) {
+      wrap.dataset.cardFade = btn.dataset.cardFade = cardFade;
+    }
+  }
+
   function mount() {
     const settingsBtn = document.querySelector('[data-testid="settings-button"]');
     const parent = settingsBtn?.parentElement ?? null;
@@ -288,13 +311,17 @@
         return;
       }
       mounted = mount();
-      if (mounted) stopFastMount();
+      if (mounted) {
+        syncCardFade();
+        stopFastMount();
+      }
     }, 120);
   }
 
   function maintainMount() {
     const wasMounted = mounted;
     mounted = mount();
+    syncCardFade();
     if (mounted) stopFastMount();
     else if (wasMounted) startFastMount();
   }
@@ -312,6 +339,12 @@
     void sync(true);
   }
 
+  function onPointerDown() {
+    clearTimeout(pressedTimer);
+    btn.dataset.pressed = '1';
+    pressedTimer = setTimeout(() => delete btn.dataset.pressed, 150);
+  }
+
   try {
     applyQuota(JSON.parse(window.localStorage.getItem(cacheKey)));
   } catch (error) {
@@ -326,6 +359,8 @@
   const countdownTimer = setInterval(renderCountdown, 30000);
   document.addEventListener('visibilitychange', onVisibilityChange);
   btn.addEventListener('click', onClick);
+  btn.addEventListener('pointerenter', syncCardFade);
+  btn.addEventListener('pointerdown', onPointerDown);
 
   function teardown() {
     if (disposed) return;
@@ -336,14 +371,20 @@
     clearTimeout(syncTimer);
     clearTimeout(noticeTimer);
     clearTimeout(loadingTimer);
+    clearTimeout(pressedTimer);
     delete btn.dataset.loading;
+    delete btn.dataset.pressed;
     if (request) {
       cancelRequest(request);
       request = null;
     }
     observer.disconnect();
+    cardFadeObserver.disconnect();
+    observedQuotaBtn = null;
     document.removeEventListener('visibilitychange', onVisibilityChange);
     btn.removeEventListener('click', onClick);
+    btn.removeEventListener('pointerenter', syncCardFade);
+    btn.removeEventListener('pointerdown', onPointerDown);
     wrap.remove();
     if (window.__ag_desk_teardown_codex_quota_fn === teardown) {
       delete window.__ag_desk_teardown_codex_quota_fn;
